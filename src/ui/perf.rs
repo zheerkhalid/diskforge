@@ -191,6 +191,11 @@ impl App {
     }
 
     fn start_bench(&mut self) {
+        // Demo mode first: it must not create even the empty test folder.
+        if self.demo {
+            self.toast("Demo mode: the speed test does not run. The results shown are invented.", false);
+            return;
+        }
         let letter = self.settings.bench_letter.clone();
         let folder = match bench::test_folder(&letter) {
             Ok(f) => f,
@@ -199,11 +204,6 @@ impl App {
                 return;
             }
         };
-        if self.demo {
-            let _ = std::fs::remove_dir(&folder);
-            self.toast("Demo mode: the speed test does not run. The results shown are invented.", false);
-            return;
-        }
         let tests = bench::standard_tests(self.settings.bench_queue, self.settings.bench_threads);
         let progress = Arc::new(Mutex::new(bench::Progress::default()));
         let stop = Arc::new(AtomicBool::new(false));

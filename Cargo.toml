@@ -1,6 +1,6 @@
 [package]
 name = "diskforge"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 description = "Drive health, performance and everything else about your storage, in plain language"
 authors = ["Zheer Khalid (https://zheer.dev)"]
@@ -49,6 +49,7 @@ features = [
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Ole",
+    "Win32_System_Power",
     "Win32_System_Registry",
     "Win32_System_Rpc",
     "Win32_System_SystemInformation",

@@ -228,7 +228,8 @@ pub struct Drive {
     pub bus_detail: String,
     /// The speed the link runs at now: "PCIe 4.0 x4", "SATA 6 Gb/s".
     pub link: String,
-    /// The fastest the drive supports, when it differs.
+    /// The fastest the drive supports (the same as `link` when it runs at
+    /// its best); empty when unknown.
     pub link_max: String,
     pub kind: DriveKind,
     /// "SSD", "HDD" or "" when unknown.
@@ -260,6 +261,10 @@ pub struct Drive {
     /// Other technical facts: (label, value).
     pub info: Vec<(String, String)>,
     pub assessment: Assessment,
+    /// A hard disk that had spun down at a background check and was left
+    /// alone: its health values are carried over from the check before.
+    #[serde(default)]
+    pub asleep: bool,
 }
 
 impl Drive {
@@ -292,6 +297,25 @@ impl Drive {
     pub fn key(&self) -> String {
         let text = format!("{}|{}|{}", self.model, self.serial, self.size_bytes / 1_000_000_000);
         format!("{:016x}", fnv1a(text.as_bytes()))
+    }
+
+    /// "PCIe 4.0 x4 (the fastest it supports)", "SATA 3 Gb/s (supports
+    /// SATA 6 Gb/s)", or just the speed when the maximum is unknown.
+    pub fn link_text(&self) -> String {
+        if self.link.is_empty() {
+            String::new()
+        } else if self.link_max.is_empty() {
+            self.link.clone()
+        } else if self.link_max == self.link {
+            format!("{} (the fastest it supports)", self.link)
+        } else {
+            format!("{} (supports {})", self.link, self.link_max)
+        }
+    }
+
+    /// True when the drive is connected more slowly than it could be.
+    pub fn link_below_max(&self) -> bool {
+        !self.link.is_empty() && !self.link_max.is_empty() && self.link != self.link_max
     }
 
     pub fn letters(&self) -> Vec<String> {

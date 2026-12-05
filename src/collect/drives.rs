@@ -38,6 +38,8 @@ pub const NEEDS_ADMIN: &str =
 pub const USB_HIDES: &str =
     "the USB enclosure or adapter this drive sits in does not pass the drive's health data through";
 pub const NO_PASS_THROUGH: &str = "this kind of connection does not pass health data through";
+pub const ASLEEP: &str =
+    "the hard disk had spun down, and a background check does not wake it (press F5 to read it now)";
 
 // ----------------------------------------------------------------------------------
 // Pure decoding
@@ -472,6 +474,25 @@ fn disk_nodes() -> Vec<(u32, u32)> {
     out
 }
 
+/// The fastest PCIe link a drive supports, from the device's "maximum link
+/// speed / width" properties. Empty when they are missing or do not make
+/// sense (a maximum below the speed in use).
+pub fn max_link_text(speed: u32, width: u32, max_speed: u32, max_width: u32) -> String {
+    if max_speed < speed || max_width < width {
+        return String::new();
+    }
+    identify::pcie_text(max_speed, max_width)
+}
+
+/// True when Windows says the disk has spun down (a low-power state). Asking
+/// does not wake it. Any failure counts as "awake".
+fn spun_down(handle: &Handle) -> bool {
+    let mut on = windows::Win32::Foundation::BOOL(1);
+    // SAFETY: a valid handle and a plain out-parameter.
+    let ok = unsafe { windows::Win32::System::Power::GetDevicePowerState(handle.0, &mut on) };
+    ok.as_bool() && !on.as_bool()
+}
+
 /// What the device tree says about how a disk is attached.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Attachment {
@@ -721,7 +742,9 @@ fn apply_ata_identity(d: &mut Drive, id: &AtaIdentity) {
     }
     if id.sata_gen_now > 0 {
         d.link = identify::sata_speed(id.sata_gen_now).into();
-        if id.sata_gen_max > id.sata_gen_now {
+        // The fastest the drive supports, also when it runs at that speed,
+        // so that "Connection speed" can say so.
+        if id.sata_gen_max >= id.sata_gen_now {
             d.link_max = identify::sata_speed(id.sata_gen_max).into();
         }
     }
@@ -830,7 +853,13 @@ fn apply_nvme_identity(d: &mut Drive, id: &NvmeIdentity) {
         "Can wipe all data inside the drive. DiskForge never uses it."));
 }
 
-fn read_drive(index: u32, letters: &[(String, u32, u64)], nodes: &[(u32, u32)], elevated: bool) -> Option<Drive> {
+fn read_drive(
+    index: u32,
+    letters: &[(String, u32, u64)],
+    nodes: &[(u32, u32)],
+    elevated: bool,
+    skip_if_asleep: bool,
+) -> Option<Drive> {
     let handle = open_device(&drive_path(index), 0).ok()?;
     let mut d = Drive {
         index,
@@ -893,8 +922,16 @@ fn read_drive(index: u32, letters: &[(String, u32, u64)], nodes: &[(u32, u32)], 
         d.logical_sector = Some(logical);
         d.physical_sector = Some(physical);
     }
-    d.fallback_temperature =
-        query_property(&handle, PROPERTY_TEMPERATURE, 512).and_then(|b| parse_temperature(&b));
+    // A hard disk that has spun down is left alone when the caller allows
+    // it: every health read (and the temperature query) would wake it.
+    d.asleep = skip_if_asleep && d.media == "HDD" && spun_down(&handle);
+    if d.asleep {
+        d.smart_note = ASLEEP.to_string();
+    }
+    if !d.asleep {
+        d.fallback_temperature =
+            query_property(&handle, PROPERTY_TEMPERATURE, 512).and_then(|b| parse_temperature(&b));
+    }
 
     let (size, sector) = disk_size(&handle);
     d.size_bytes = size;
@@ -917,9 +954,7 @@ fn read_drive(index: u32, letters: &[(String, u32, u64)], nodes: &[(u32, u32)], 
         if let Some((s, w)) = a.pcie_now {
             d.link = identify::pcie_text(s, w);
             if let Some((ms, mw)) = a.pcie_max {
-                if (ms, mw) != (s, w) && ms >= s {
-                    d.link_max = identify::pcie_text(ms, mw);
-                }
+                d.link_max = max_link_text(s, w, ms, mw);
             }
         }
         match a.usb_driver.to_ascii_lowercase().as_str() {
@@ -930,7 +965,9 @@ fn read_drive(index: u32, letters: &[(String, u32, u64)], nodes: &[(u32, u32)], 
     }
 
     d.kind = kind_of(bus, &d.media);
-    read_health(&handle, bus, &mut d, elevated);
+    if !d.asleep {
+        read_health(&handle, bus, &mut d, elevated);
+    }
     d.kind = kind_of(bus, &d.media);
     if d.rotation_rpm.is_none() && d.media == "SSD" {
         d.rotation_rpm = Some(0);
@@ -968,12 +1005,12 @@ fn windows_disk_facts() -> Vec<(u32, Option<u32>, String)> {
 
 /// Every physical drive with identification, connection, partitions and
 /// health data (not yet assessed). Takes tens of milliseconds per drive.
-pub fn drives(elevated: bool) -> Vec<Drive> {
+pub fn drives(elevated: bool, skip_if_asleep: &[u32]) -> Vec<Drive> {
     let letters = letter_extents();
     let nodes = disk_nodes();
     let facts = windows_disk_facts();
     (0..=MAX_DRIVE_INDEX)
-        .filter_map(|index| read_drive(index, &letters, &nodes, elevated))
+        .filter_map(|index| read_drive(index, &letters, &nodes, elevated, skip_if_asleep.contains(&index)))
         .map(|mut d| {
             if let Some((_, rpm, health)) = facts.iter().find(|f| f.0 == d.index) {
                 if d.rotation_rpm.is_none() {
@@ -1130,7 +1167,14 @@ pub fn link_volumes(drives: &mut [Drive], volumes: &[Volume]) {
 
 /// A full read of all drives and volumes (health not yet assessed).
 pub fn scan(elevated: bool) -> Scan {
-    let mut drives = drives(elevated);
+    scan_with(elevated, &[])
+}
+
+/// [`scan`], leaving the hard disks in `skip_if_asleep` (by number) alone
+/// when they have spun down: such a drive comes back with `asleep` set and
+/// without health data.
+pub fn scan_with(elevated: bool, skip_if_asleep: &[u32]) -> Scan {
+    let mut drives = drives(elevated, skip_if_asleep);
     let volumes = volumes();
     link_volumes(&mut drives, &volumes);
     Scan {
@@ -1269,6 +1313,41 @@ mod tests {
         // A known state is not replaced by an unknown one.
         set_feature(&mut d, feature(F_TRIM, None, "?", ""));
         assert_eq!(d.feature(F_TRIM).unwrap().state, Some(true));
+    }
+
+    #[test]
+    fn maximum_link_speed_is_always_known() {
+        // Running at its best: the maximum is still filled in (it was empty).
+        assert_eq!(max_link_text(4, 4, 4, 4), "PCIe 4.0 x4");
+        // A Gen4 drive in a Gen3 slot, and one on fewer lanes.
+        assert_eq!(max_link_text(3, 4, 4, 4), "PCIe 4.0 x4");
+        assert_eq!(max_link_text(4, 2, 4, 4), "PCIe 4.0 x4");
+        // Nonsense (maximum below the speed in use) or unknown codes: empty.
+        assert_eq!(max_link_text(4, 4, 3, 4), "");
+        assert_eq!(max_link_text(4, 4, 4, 1), "");
+        assert_eq!(max_link_text(4, 4, 9, 4), "");
+
+        let mut d = Drive { link: "PCIe 4.0 x4".into(), link_max: max_link_text(4, 4, 4, 4), ..Default::default() };
+        assert_eq!(d.link_text(), "PCIe 4.0 x4 (the fastest it supports)");
+        assert!(!d.link_below_max());
+        d.link = "PCIe 3.0 x4".into();
+        assert_eq!(d.link_text(), "PCIe 3.0 x4 (supports PCIe 4.0 x4)");
+        assert!(d.link_below_max());
+        d.link_max.clear();
+        assert_eq!(d.link_text(), "PCIe 3.0 x4");
+        assert!(!d.link_below_max());
+
+        // A SATA drive at its fastest speed says so too.
+        let mut block = super::identify::tests::ata_identify_block("Contoso CS900 480GB", true);
+        block[77 * 2] = 3 << 1;
+        let sum = block[..511].iter().fold(0u8, |s, &b| s.wrapping_add(b));
+        block[511] = 0u8.wrapping_sub(sum);
+        let id = identify::parse_ata_identify(&block).unwrap();
+        let mut d = Drive { bus: "SATA".into(), ..Default::default() };
+        apply_ata_identity(&mut d, &id);
+        assert_eq!((d.link.as_str(), d.link_max.as_str()), ("SATA 6 Gb/s", "SATA 6 Gb/s"));
+        let row = crate::report::identity(&d).into_iter().find(|r| r.0 == "Connection speed").unwrap();
+        assert_eq!(row.1, "SATA 6 Gb/s (the fastest it supports)");
     }
 
     #[test]

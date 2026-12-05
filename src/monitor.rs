@@ -4,7 +4,7 @@
 use crate::collect::activity::DiskSampler;
 use crate::collect::drives;
 use crate::history::{self, Event, Snapshot, Store};
-use crate::model::{DiskSample, Health, Scan};
+use crate::model::{DiskSample, Drive, Health, Scan};
 use crate::settings::Settings;
 use crate::tray::Tray;
 use crate::util::{fmt_temp, now_unix};
@@ -223,8 +223,8 @@ fn health_loop(
     while !stop.load(Ordering::Relaxed) {
         let c = config.lock().map(|c| c.clone()).ok();
         let Some(c) = c else { break };
-        let due = check_now.swap(false, Ordering::Relaxed)
-            || last.map_or(true, |l| l.elapsed().as_secs() >= c.check_s);
+        let forced = check_now.swap(false, Ordering::Relaxed);
+        let due = forced || last.is_none_or(|l| l.elapsed().as_secs() >= c.check_s);
         if !due {
             std::thread::sleep(Duration::from_millis(250));
             continue;
@@ -234,7 +234,18 @@ fn health_loop(
             s.scanning = true;
         }
         wake();
-        let mut scan = drives::scan(elevated);
+        // A timed check leaves spun-down hard disks asleep (reading their
+        // health would wake them); a check the user asked for reads all.
+        let before: Arc<Scan> = shared.lock().map(|s| s.scan.clone()).unwrap_or_default();
+        let skip = if forced { Vec::new() } else { sleep_candidates(&before) };
+        let mut scan = drives::scan_with(elevated, &skip);
+        for d in &mut scan.drives {
+            if d.asleep {
+                if let Some(prev) = before.drives.iter().find(|p| p.index == d.index && p.size_bytes == d.size_bytes) {
+                    carry_over(d, prev);
+                }
+            }
+        }
         let now = now_unix();
         let mut new_events: Vec<Event> = Vec::new();
         let mut histories = HashMap::new();
@@ -242,7 +253,9 @@ fn health_loop(
             let key = d.key();
             let past = store.load(&key);
             d.assessment = crate::health::assess(d, &past, c.rated_tbw.get(&key).copied(), now);
-            if d.attributes.is_empty() && d.predicts_failure.is_none() {
+            // Nothing new to record or compare: no data, or values carried
+            // over from the last check because the disk was asleep.
+            if d.asleep || (d.attributes.is_empty() && d.predicts_failure.is_none()) {
                 histories.insert(key, Arc::new(past));
                 continue;
             }
@@ -301,6 +314,36 @@ fn health_loop(
     }
 }
 
+/// The drives a timed check may leave alone when they have spun down: hard
+/// disks whose health was read before (there is something to show).
+pub fn sleep_candidates(previous: &Scan) -> Vec<u32> {
+    previous
+        .drives
+        .iter()
+        .filter(|d| d.media == "HDD" && !d.attributes.is_empty())
+        .map(|d| d.index)
+        .collect()
+}
+
+/// Label of the information row on a drive left asleep.
+pub const POWER_STATE: &str = "Power state";
+
+/// Gives a drive that was left asleep the health values of the last check,
+/// keeping what was read now (partitions) and saying so.
+pub fn carry_over(asleep: &mut Drive, previous: &Drive) {
+    let partitions = std::mem::take(&mut asleep.partitions);
+    let style = std::mem::take(&mut asleep.partition_style);
+    *asleep = previous.clone();
+    asleep.partitions = partitions;
+    asleep.partition_style = style;
+    asleep.asleep = true;
+    asleep.info.retain(|(k, _)| k != POWER_STATE);
+    asleep.info.push((
+        POWER_STATE.into(),
+        "Spun down at the last check and not woken: the health values are from the check before".into(),
+    ));
+}
+
 fn short_drive(name: &str) -> String {
     name.split(" · ").next().unwrap_or(name).to_string()
 }
@@ -344,5 +387,42 @@ fn activity_loop(
         while Instant::now() < until && !stop.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(100));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Partition;
+
+    #[test]
+    fn sleeping_hard_disks_keep_their_last_values() {
+        let scan = crate::demo::scan();
+        // Only hard disks with health data are left asleep by a timed check.
+        let hdds: Vec<u32> = scan.drives.iter().filter(|d| d.media == "HDD" && !d.attributes.is_empty()).map(|d| d.index).collect();
+        assert!(!hdds.is_empty());
+        assert_eq!(sleep_candidates(&scan), hdds);
+        assert!(sleep_candidates(&Scan::default()).is_empty());
+
+        let previous = scan.drives.iter().find(|d| d.index == hdds[0]).unwrap().clone();
+        let mut now = Drive {
+            index: previous.index,
+            size_bytes: previous.size_bytes,
+            asleep: true,
+            smart_note: crate::collect::drives::ASLEEP.into(),
+            partitions: vec![Partition { number: 9, ..Default::default() }],
+            partition_style: "GPT".into(),
+            ..Default::default()
+        };
+        carry_over(&mut now, &previous);
+        assert!(now.asleep);
+        assert_eq!(now.attributes, previous.attributes);
+        assert_eq!(now.key(), previous.key(), "the history stays with the drive");
+        assert_eq!(now.partitions[0].number, 9, "what was read now is kept");
+        assert_eq!(now.info.iter().filter(|(k, _)| k == POWER_STATE).count(), 1);
+        // Asleep twice in a row: still one note.
+        let again = now.clone();
+        carry_over(&mut now, &again);
+        assert_eq!(now.info.iter().filter(|(k, _)| k == POWER_STATE).count(), 1);
     }
 }

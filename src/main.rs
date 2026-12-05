@@ -49,7 +49,13 @@ fn scan_for_report(demo: bool) -> diskforge::model::Scan {
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let has = |flag: &str| args.iter().any(|a| a == flag);
-    let value = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned();
+    let value = |flag: &str| diskforge::cli::value(&args, flag);
+
+    if let Err(e) = diskforge::cli::check(&args) {
+        attach_console();
+        println!("{e}\n\n{USAGE}");
+        std::process::exit(2);
+    }
 
     if has("--help") || has("-h") || has("/?") {
         attach_console();

@@ -193,7 +193,7 @@ impl App {
                         self.settings.check_minutes = CHECK_MINUTES[i];
                     }
                 });
-                ui.label(RichText::new("A check only reads the drives' health data. Reading it can wake a sleeping hard disk, so a longer interval suits PCs whose disks spin down.").size(12.5).color(p.faint));
+                ui.label(RichText::new("A check only reads the drives' health data. A hard disk that has spun down is left asleep and keeps the values of the check before; F5 reads every drive now.").size(12.5).color(p.faint));
                 ui.add_space(6.0);
                 widgets::checkbox(ui, &mut self.settings.keep_history, "Keep a history of every drive's health (for the charts and alerts)");
                 widgets::checkbox(ui, &mut self.settings.notifications, "Show a Windows notification when a drive gets worse");

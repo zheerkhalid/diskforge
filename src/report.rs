@@ -133,11 +133,7 @@ pub fn identity(d: &Drive) -> Vec<(String, String)> {
         ("Capacity".into(), format!("{} ({} bytes)", fmt_bytes(d.size_bytes), fmt_count(d.size_bytes))),
     ];
     if !d.link.is_empty() {
-        let mut link = d.link.clone();
-        if !d.link_max.is_empty() {
-            link.push_str(&format!(" (supports {})", d.link_max));
-        }
-        rows.push(("Connection speed".into(), link));
+        rows.push(("Connection speed".into(), d.link_text()));
     }
     if !d.bus_detail.is_empty() {
         rows.push(("Connection".into(), d.bus_detail.clone()));

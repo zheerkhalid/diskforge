@@ -4,6 +4,20 @@ All notable changes to DiskForge are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the version numbers follow
 [Semantic Versioning](https://semver.org/).
 
+## [1.0.1] - 2026-12-05
+
+### Fixed
+
+- **Maximum link speed**: "Connection speed" now always shows the fastest link the drive supports, also when it already runs at it ("PCIe 4.0 x4 (the fastest it supports)"). Before, the maximum was left empty unless the drive ran slower than it could, for NVMe and SATA drives alike.
+- **Demo mode no longer touches the disk**: starting the speed test in demo mode created (and removed) a real, empty test folder on the chosen drive. The test folder is now refused in demo mode.
+- **Command line**: `--report` without a file name opened the window instead of writing a report, `--report --format txt` wrote a report to a file named `--format`, and mistyped switches were silently ignored. Missing values, unknown switches and unknown formats now print a clear message and the usage, with exit code 2.
+
+### Added
+
+- **Sleeping hard disks are left asleep**: a timed background check no longer wakes a hard disk that has spun down. It keeps the health values of the check before and says so under Details ("Power state"); F5 or "Check now" still reads every drive.
+- **Leftover test folders are tidied up**: an empty speed-test folder left behind by a run that was ended abruptly is removed at the next run (only empty folders with DiskForge's own name).
+- **Fuzz-style tests** for every decoder of drive and Windows data (ATA SMART, NVMe health log, ATA and NVMe identify, device descriptor, partition layout, temperature, write cache, alignment, activity counters): random and half-valid bytes, thousands of rounds, no panics. Plus tests of the 128-bit NVMe counters (512,000-byte data units, saturation) and the Kelvin conversion.
+
 ## [1.0.0] - 2026-12-05
 
 First release.

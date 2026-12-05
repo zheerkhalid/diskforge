@@ -291,7 +291,7 @@ pub fn explain(run: &mut BenchRun, drive: Option<&Drive>) {
         });
     }
     if let Some(d) = drive {
-        if !d.link_max.is_empty() && d.link != d.link_max {
+        if d.link_below_max() {
             lines.push(format!(
                 "The drive is connected at {} although it supports {}: it may be in a slower slot or port.",
                 d.link, d.link_max
@@ -606,6 +606,23 @@ pub fn free_bytes(dir: &Path) -> Option<u64> {
     Some(free)
 }
 
+/// The start of the name of every test folder.
+const FOLDER_PREFIX: &str = "DiskForge benchmark ";
+
+/// Removes empty test folders left behind by a run that was ended before it
+/// could tidy up (the test file itself is deleted by Windows when the
+/// program ends). Only empty folders with DiskForge's own name are removed.
+pub fn remove_stale_folders(parent: &Path) {
+    let Ok(entries) = std::fs::read_dir(parent) else { return };
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if name.starts_with(FOLDER_PREFIX) && e.file_type().is_ok_and(|t| t.is_dir()) {
+            // `remove_dir` refuses folders that are not empty.
+            let _ = std::fs::remove_dir(e.path());
+        }
+    }
+}
+
 /// The folder the test file goes into, on the volume `letter` ("D:"):
 /// a new folder at the root, or in the user's temporary folder when that is
 /// on the same volume (the root of the system drive needs administrator
@@ -615,6 +632,9 @@ pub fn test_folder(letter: &str) -> Result<PathBuf, String> {
     if !(letter.len() == 2 && letter.ends_with(':') && letter.as_bytes()[0].is_ascii_alphabetic()) {
         return Err("Choose a drive letter for the test.".into());
     }
+    if crate::sys::is_demo() {
+        return Err("Demo mode: the speed test does not run, and nothing is written.".into());
+    }
     let root = format!("{letter}\\");
     let w = wide(&root);
     // SAFETY: NUL-terminated string.
@@ -622,13 +642,15 @@ pub fn test_folder(letter: &str) -> Result<PathBuf, String> {
     if kind != 2 && kind != 3 {
         return Err(format!("{letter} is not a local drive that can be tested."));
     }
-    let name = format!("DiskForge benchmark {}-{}", std::process::id(), now_unix());
+    let name = format!("{FOLDER_PREFIX}{}-{}", std::process::id(), now_unix());
+    remove_stale_folders(Path::new(&root));
     let at_root = PathBuf::from(&root).join(&name);
     if std::fs::create_dir(&at_root).is_ok() {
         return Ok(at_root);
     }
     let temp = std::env::temp_dir();
     if temp.to_string_lossy().to_ascii_uppercase().starts_with(&letter) {
+        remove_stale_folders(&temp);
         let p = temp.join(&name);
         std::fs::create_dir(&p).map_err(|e| format!("Could not create the test folder: {e}"))?;
         return Ok(p);
@@ -975,6 +997,34 @@ mod tests {
         assert!(test_folder("").is_err());
         assert!(test_folder("..").is_err());
         assert!(test_folder("\\\\server").is_err());
+    }
+
+    #[test]
+    fn demo_mode_creates_no_test_folder() {
+        // The speed test page used to create (and remove) a real folder on
+        // the chosen drive even in demo mode.
+        crate::sys::set_demo(true);
+        let r = test_folder("D:");
+        crate::sys::set_demo(false);
+        assert!(r.unwrap_err().contains("Demo mode"));
+    }
+
+    #[test]
+    fn only_empty_leftover_test_folders_are_removed() {
+        let dir = std::env::temp_dir().join(format!("diskforge-stale-{}", std::process::id()));
+        let empty = dir.join(format!("{FOLDER_PREFIX}1-2"));
+        let busy = dir.join(format!("{FOLDER_PREFIX}3-4"));
+        let other = dir.join("Other folder");
+        for d in [&empty, &busy, &other] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(busy.join("keep.txt"), b"x").unwrap();
+        remove_stale_folders(&dir);
+        assert!(!empty.exists());
+        assert!(busy.join("keep.txt").exists(), "a folder with files is never touched");
+        assert!(other.exists(), "folders with other names are never touched");
+        remove_stale_folders(&dir.join("missing"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A real, small run on D: (read-only for everything but the test file,

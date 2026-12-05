@@ -21,7 +21,7 @@ Every SSD, hard disk, NVMe and USB drive in your PC: a clear verdict in plain wo
   <img alt="Read-only" src="https://img.shields.io/badge/drives-read%20only-10C98F?style=flat-square" />
   <img alt="Setup and portable" src="https://img.shields.io/badge/setup%20%2B%20portable-no%20runtimes-10C98F?style=flat-square" />
   <img alt="No telemetry" src="https://img.shields.io/badge/telemetry-none-10C98F?style=flat-square" />
-  <img alt="Tests" src="https://img.shields.io/badge/tests-81%20passing-10C98F?style=flat-square" />
+  <img alt="Tests" src="https://img.shields.io/badge/tests-93%20passing-10C98F?style=flat-square" />
   <img alt="Made by Zheer Khalid" src="https://img.shields.io/badge/made%20by-Zheer%20Khalid-26C6DA?style=flat-square" />
 </p>
 
@@ -80,6 +80,7 @@ Every SSD, hard disk, NVMe and USB drive in your PC: a clear verdict in plain wo
 - Charts of temperature, health and wear, data written and bad sectors, for 7, 30 or 90 days or everything
 - An alert when something gets worse: more bad sectors, cable errors, wear, heat, or a worse status
 - Notification-area icon showing the worst state or the hottest temperature, Windows notifications, start with Windows
+- Timed checks leave hard disks that have spun down asleep (they keep the last values until they are awake or you press F5)
 
 </td>
 </tr>

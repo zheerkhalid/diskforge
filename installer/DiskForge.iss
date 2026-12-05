@@ -1,7 +1,7 @@
 ; DiskForge installer (Inno Setup 6). Installs for the current user only: no administrator rights needed.
 
 #ifndef AppVersion
-  #define AppVersion "1.0.0"
+  #define AppVersion "1.0.1"
 #endif
 ; Where cargo put the build (scripts/package.ps1 passes CARGO_TARGET_DIR when it is set).
 #ifndef TargetDir
