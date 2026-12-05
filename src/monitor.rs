@@ -1,0 +1,348 @@
+//! Background work: health checks at an interval (with history, alerts and
+//! the tray icon) and live activity once a second while the window shows.
+
+use crate::collect::activity::DiskSampler;
+use crate::collect::drives;
+use crate::history::{self, Event, Snapshot, Store};
+use crate::model::{DiskSample, Health, Scan};
+use crate::settings::Settings;
+use crate::tray::Tray;
+use crate::util::{fmt_temp, now_unix};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Seconds of live activity kept for the charts.
+pub const ACTIVITY_SECONDS: usize = 300;
+
+#[derive(Default)]
+pub struct Shared {
+    pub scan: Arc<Scan>,
+    pub scanned: bool,
+    pub scanning: bool,
+    pub histories: HashMap<String, Arc<Vec<Snapshot>>>,
+    pub events: Vec<Event>,
+    /// Per drive index: the last [`ACTIVITY_SECONDS`] samples.
+    pub activity: HashMap<u32, VecDeque<DiskSample>>,
+    pub activity_tick: u64,
+    pub last_error: Option<String>,
+}
+
+/// The settings the background thread needs.
+#[derive(Clone, Debug, PartialEq)]
+struct Config {
+    check_s: u64,
+    notifications: bool,
+    notify_temperature: bool,
+    keep_history: bool,
+    tray_temperature: bool,
+    fahrenheit: bool,
+    rated_tbw: std::collections::BTreeMap<String, f64>,
+}
+
+impl Config {
+    fn from(s: &Settings) -> Config {
+        Config {
+            check_s: u64::from(s.check_minutes) * 60,
+            notifications: s.notifications,
+            notify_temperature: s.notify_temperature,
+            keep_history: s.keep_history,
+            tray_temperature: s.tray_temperature,
+            fahrenheit: s.fahrenheit,
+            rated_tbw: s.rated_tbw.clone(),
+        }
+    }
+}
+
+pub struct Monitor {
+    pub shared: Arc<Mutex<Shared>>,
+    config: Arc<Mutex<Config>>,
+    check_now: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    pub ui_visible: Arc<AtomicBool>,
+    tray: Arc<Mutex<Option<Tray>>>,
+    demo: bool,
+}
+
+impl Monitor {
+    pub fn start(demo: bool, settings: &Settings, wake: Arc<dyn Fn() + Send + Sync>) -> Monitor {
+        let m = Monitor {
+            shared: Arc::new(Mutex::new(Shared::default())),
+            config: Arc::new(Mutex::new(Config::from(settings))),
+            check_now: Arc::new(AtomicBool::new(true)),
+            stop: Arc::new(AtomicBool::new(false)),
+            ui_visible: Arc::new(AtomicBool::new(true)),
+            tray: Arc::new(Mutex::new(None)),
+            demo,
+        };
+        if demo {
+            let mut s = m.shared.lock().expect("fresh lock");
+            let scan = crate::demo::scan();
+            for d in &scan.drives {
+                s.histories.insert(d.key(), Arc::new(crate::demo::history(d.index)));
+            }
+            s.scan = Arc::new(scan);
+            s.scanned = true;
+            s.events = crate::demo::events();
+            // A full five minutes of invented activity.
+            for i in 0..ACTIVITY_SECONDS {
+                for sample in crate::demo::activity(i as f64) {
+                    s.activity.entry(sample.index).or_default().push_back(sample);
+                }
+            }
+        }
+        // Health checks.
+        {
+            let (shared, config, check_now, stop, tray, wake) = (
+                m.shared.clone(),
+                m.config.clone(),
+                m.check_now.clone(),
+                m.stop.clone(),
+                m.tray.clone(),
+                wake.clone(),
+            );
+            if !demo {
+                std::thread::Builder::new()
+                    .name("diskforge-health".into())
+                    .spawn(move || health_loop(shared, config, check_now, stop, tray, wake))
+                    .ok();
+            }
+        }
+        // Live activity.
+        {
+            let (shared, stop, visible) = (m.shared.clone(), m.stop.clone(), m.ui_visible.clone());
+            std::thread::Builder::new()
+                .name("diskforge-activity".into())
+                .spawn(move || activity_loop(shared, stop, visible, wake, demo))
+                .ok();
+        }
+        m
+    }
+
+    pub fn set_tray(&self, tray: Option<Tray>) {
+        if let Ok(mut t) = self.tray.lock() {
+            *t = tray;
+        }
+        if let Ok(s) = self.shared.lock() {
+            if s.scanned {
+                if let Ok(c) = self.config.lock() {
+                    update_tray(&self.tray, &s.scan, &c);
+                }
+            }
+        }
+    }
+
+    pub fn apply_settings(&self, settings: &Settings) {
+        let new = Config::from(settings);
+        if let Ok(mut c) = self.config.lock() {
+            let rerate = c.rated_tbw != new.rated_tbw;
+            let tray_changed = c.tray_temperature != new.tray_temperature || c.fahrenheit != new.fahrenheit;
+            *c = new;
+            if rerate {
+                self.check_now.store(true, Ordering::Relaxed);
+            }
+            if tray_changed {
+                if let Ok(s) = self.shared.lock() {
+                    update_tray(&self.tray, &s.scan, &c);
+                }
+            }
+        }
+    }
+
+    /// Reads all drives again now (F5, the tray menu, after elevation).
+    pub fn check_now(&self) {
+        if !self.demo {
+            self.check_now.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub fn clear_events(&self) {
+        if let Ok(mut s) = self.shared.lock() {
+            s.events.clear();
+        }
+        if !self.demo {
+            let _ = Store::new(&crate::sys::app_dir()).save_events(&[]);
+        }
+    }
+
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// The tray icon shows the worst state (or the hottest temperature) and a
+/// tooltip with one line per drive.
+fn update_tray(tray: &Arc<Mutex<Option<Tray>>>, scan: &Scan, c: &Config) {
+    let Ok(guard) = tray.lock() else { return };
+    let Some(tray) = guard.as_ref() else { return };
+    let worst = scan.worst();
+    let value = if c.tray_temperature {
+        scan.hottest()
+            .map(|t| {
+                let v = if c.fahrenheit { crate::util::c_to_f(t) } else { t };
+                format!("{v:.0}")
+            })
+            .unwrap_or_default()
+    } else {
+        match worst {
+            Health::Failing | Health::ReplaceSoon => "!".to_string(),
+            _ => String::new(),
+        }
+    };
+    let mut tip = format!("DiskForge: {}", if scan.drives.is_empty() { "no drives" } else { worst.label() });
+    for d in scan.drives.iter().take(4) {
+        let temp = d
+            .assessment
+            .temperature_c
+            .map(|t| format!(", {}", fmt_temp(t, c.fahrenheit)))
+            .unwrap_or_default();
+        let name: String = d.title().chars().take(22).collect();
+        tip.push_str(&format!("\n{}: {}{}", name, d.assessment.status.label(), temp));
+    }
+    tray.set_value(&value, &tip);
+}
+
+fn health_loop(
+    shared: Arc<Mutex<Shared>>,
+    config: Arc<Mutex<Config>>,
+    check_now: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    tray: Arc<Mutex<Option<Tray>>>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+) {
+    let store = Store::new(&crate::sys::app_dir());
+    if let Ok(mut s) = shared.lock() {
+        s.events = store.load_events();
+    }
+    let elevated = crate::sys::is_elevated();
+    let mut last: Option<Instant> = None;
+    // What each drive looked like at the previous check, so that an alert
+    // is raised once and not at every check.
+    let mut last_seen: HashMap<String, Snapshot> = HashMap::new();
+    while !stop.load(Ordering::Relaxed) {
+        let c = config.lock().map(|c| c.clone()).ok();
+        let Some(c) = c else { break };
+        let due = check_now.swap(false, Ordering::Relaxed)
+            || last.map_or(true, |l| l.elapsed().as_secs() >= c.check_s);
+        if !due {
+            std::thread::sleep(Duration::from_millis(250));
+            continue;
+        }
+        last = Some(Instant::now());
+        if let Ok(mut s) = shared.lock() {
+            s.scanning = true;
+        }
+        wake();
+        let mut scan = drives::scan(elevated);
+        let now = now_unix();
+        let mut new_events: Vec<Event> = Vec::new();
+        let mut histories = HashMap::new();
+        for d in &mut scan.drives {
+            let key = d.key();
+            let past = store.load(&key);
+            d.assessment = crate::health::assess(d, &past, c.rated_tbw.get(&key).copied(), now);
+            if d.attributes.is_empty() && d.predicts_failure.is_none() {
+                histories.insert(key, Arc::new(past));
+                continue;
+            }
+            let snap = Snapshot::from_assessment(&d.assessment, now);
+            let previous = last_seen.get(&key).cloned().or_else(|| past.last().cloned());
+            last_seen.insert(key.clone(), snap.clone());
+            let mut all = past;
+            if c.keep_history {
+                if let Ok((_, written)) = store.record(&key, &snap) {
+                    if written {
+                        all.push(snap.clone());
+                    }
+                }
+            }
+            if let Some(prev) = previous {
+                let reason = d.assessment.reasons.first().map(|r| r.text.as_str());
+                for (severity, title, text) in history::compare(&prev, &snap, &d.assessment.temp_range, reason) {
+                    if !c.notify_temperature && (title.starts_with("Too hot") || title.starts_with("Running hot")) {
+                        continue;
+                    }
+                    new_events.push(Event {
+                        time: now,
+                        drive_key: key.clone(),
+                        drive: format!("{} · {}", d.disk_name(), d.title()),
+                        severity,
+                        title,
+                        text,
+                    });
+                }
+            }
+            histories.insert(key, Arc::new(all));
+        }
+        if let Ok(guard) = tray.lock() {
+            if let Some(t) = guard.as_ref() {
+                if c.notifications {
+                    for e in new_events.iter().take(3) {
+                        t.notify(&format!("{}: {}", short_drive(&e.drive), e.title), &e.text, e.severity >= Health::ReplaceSoon);
+                    }
+                }
+            }
+        }
+        if let Ok(mut s) = shared.lock() {
+            s.events.extend(new_events.iter().cloned());
+            if !new_events.is_empty() {
+                let _ = store.save_events(&s.events);
+            }
+            let start = s.events.len().saturating_sub(history::MAX_EVENTS);
+            s.events.drain(..start);
+            s.histories = histories;
+            s.scan = Arc::new(scan);
+            s.scanned = true;
+            s.scanning = false;
+            update_tray(&tray, &s.scan, &c);
+        }
+        wake();
+    }
+}
+
+fn short_drive(name: &str) -> String {
+    name.split(" · ").next().unwrap_or(name).to_string()
+}
+
+fn activity_loop(
+    shared: Arc<Mutex<Shared>>,
+    stop: Arc<AtomicBool>,
+    visible: Arc<AtomicBool>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    demo: bool,
+) {
+    let mut sampler = DiskSampler::new();
+    let started = Instant::now();
+    let mut t = ACTIVITY_SECONDS as f64;
+    while !stop.load(Ordering::Relaxed) {
+        let tick = Instant::now();
+        if visible.load(Ordering::Relaxed) {
+            let samples = if demo {
+                t += 1.0;
+                crate::demo::activity(t)
+            } else {
+                sampler.sample()
+            };
+            if let Ok(mut s) = shared.lock() {
+                for sample in samples {
+                    let q = s.activity.entry(sample.index).or_default();
+                    q.push_back(sample);
+                    while q.len() > ACTIVITY_SECONDS {
+                        q.pop_front();
+                    }
+                }
+                s.activity_tick += 1;
+            }
+            wake();
+        }
+        let _ = started;
+        let spent = tick.elapsed();
+        let wait = Duration::from_millis(1000).saturating_sub(spent);
+        // Sleep in short steps so that stopping is quick.
+        let until = Instant::now() + wait;
+        while Instant::now() < until && !stop.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
