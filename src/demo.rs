@@ -30,6 +30,7 @@ fn ata_block(rows: &[(u8, u8, u8, u8, u8, u64)]) -> (Vec<u8>, Vec<u8>) {
     (data, thresholds)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn nvme_page(temp_c: u16, spare: u8, used: u8, read_units: u128, written_units: u128, cycles: u128, hours: u128, unsafe_off: u128) -> Vec<u8> {
     let mut log = vec![0u8; 512];
     log[1..3].copy_from_slice(&(273 + temp_c).to_le_bytes());

@@ -778,7 +778,7 @@ fn run_inner(
                                 Pattern::Sequential => (t * region_len, region_len),
                                 Pattern::Random => (0, size),
                             };
-                            worker(file, op, &spec, region, deadline, stop, 0xA076_1D64_78BD_642F ^ (t + 1) * 0x9E37)
+                            worker(file, op, &spec, region, deadline, stop, 0xA076_1D64_78BD_642F ^ ((t + 1) * 0x9E37))
                         })
                     })
                     .collect();

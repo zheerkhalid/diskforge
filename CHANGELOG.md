@@ -4,6 +4,14 @@ All notable changes to DiskForge are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the version numbers follow
 [Semantic Versioning](https://semver.org/).
 
+## [1.0.2] - 2026-12-19
+
+### Changed
+
+- **Updated dependencies: security fixes.** serde_json 1.0.157 (three advisories in 1.0.154) and newer serde, serde_core, serde_derive and owned_ttf_parser (the old versions were yanked).
+- The release build now uses exactly the versions in Cargo.lock (`cargo build --locked`), and Cargo.toml states the minimum Rust version (1.88).
+- Small code tidy-ups for the newest Rust lints; no change in behaviour.
+
 ## [1.0.1] - 2026-12-05
 
 ### Fixed

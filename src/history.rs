@@ -503,7 +503,7 @@ mod tests {
         let all: Vec<Snapshot> = (0..1000u64)
             .map(|i| Snapshot {
                 time: i,
-                realloc: Some(if i == 10 { 5 } else if i > 10 { 5 } else { 0 }),
+                realloc: Some(if i >= 10 { 5 } else { 0 }),
                 ..Default::default()
             })
             .collect();

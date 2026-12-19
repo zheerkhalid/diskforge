@@ -1,7 +1,8 @@
 [package]
 name = "diskforge"
-version = "1.0.1"
+version = "1.0.2"
 edition = "2021"
+rust-version = "1.88"
 description = "Drive health, performance and everything else about your storage, in plain language"
 authors = ["Zheer Khalid (https://zheer.dev)"]
 homepage = "https://zheer.dev"

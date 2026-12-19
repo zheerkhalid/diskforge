@@ -9,7 +9,8 @@ $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
 $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $root "target" }
 $target = [System.IO.Path]::GetFullPath($target)
 
-cargo build --release
+# --locked: the published files must match Cargo.lock at the tag.
+cargo build --release --locked
 if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
 
 $exe = Join-Path $target "release\DiskForge.exe"

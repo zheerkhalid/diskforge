@@ -105,7 +105,7 @@ pub fn normalize_serial(raw: &str) -> String {
             .collect();
         if bytes.len() == t.len() / 2 && bytes.iter().all(|b| (0x20..0x7F).contains(b)) {
             let mut swapped = bytes.clone();
-            for pair in swapped.chunks_exact_mut(2) {
+            for pair in swapped.as_chunks_mut::<2>().0 {
                 pair.swap(0, 1);
             }
             let text: String = swapped.iter().map(|&b| b as char).collect();

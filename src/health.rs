@@ -253,7 +253,7 @@ pub fn assess(d: &Drive, history: &[Snapshot], rated_tbw: Option<f64>, now: u64)
         }
     }
 
-    reasons.sort_by(|x, y| y.severity.cmp(&x.severity));
+    reasons.sort_by_key(|x| std::cmp::Reverse(x.severity));
     reasons.dedup_by(|x, y| x.text == y.text);
 
     // ---- the health figure -------------------------------------------------------
@@ -455,7 +455,7 @@ pub fn life_estimate(
             }
         }
     }
-    if a.status == Health::ReplaceSoon && years.map_or(true, |y| y > 1.0) {
+    if a.status == Health::ReplaceSoon && years.is_none_or(|y| y > 1.0) {
         parts.push("Its faults matter more than its wear: plan to replace it soon.".into());
     }
     (parts.join(" "), years.map(|y| y.min(10.0) as f32))
