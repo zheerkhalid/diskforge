@@ -462,6 +462,7 @@ pub fn surface() -> ScanResult {
         blocks,
         cancelled: false,
         error: String::new(),
+        partitions: drives().into_iter().find(|d| d.index == 2).map(|d| d.partitions).unwrap_or_default(),
     }
 }
 

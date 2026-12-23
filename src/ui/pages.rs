@@ -73,6 +73,8 @@ pub struct PageState {
     pub export_open: bool,
     pub export_format: usize,
     pub export_mask: bool,
+    /// When "Delete the health history" was clicked once.
+    pub delete_armed: Option<std::time::Instant>,
 }
 
 /// Lengths offered for the surface scan, in GB (0 = the whole drive).
@@ -100,6 +102,7 @@ impl PageState {
             export_open: false,
             export_format: 0,
             export_mask: true,
+            delete_armed: None,
         }
     }
 
@@ -115,10 +118,6 @@ impl PageState {
         }
     }
 
-    pub fn busy(&self) -> bool {
-        self.bench.is_some() || self.surface.is_some()
-    }
-
     pub fn busy_on(&self, tab: Tab) -> bool {
         match tab {
             Tab::Benchmark => self.bench.is_some(),
@@ -127,11 +126,16 @@ impl PageState {
         }
     }
 
-    /// Asks running jobs to stop (they end within a moment and clean up).
-    pub fn stop_all(&mut self) {
+    /// Asks a running speed test to stop.
+    pub fn stop_bench(&mut self) {
         if let Some(j) = &self.bench {
             j.stop.store(true, Ordering::Relaxed);
         }
+    }
+
+    /// Asks running jobs to stop (they end within a moment and clean up).
+    pub fn stop_all(&mut self) {
+        self.stop_bench();
         if let Some(j) = &self.surface {
             j.stop.store(true, Ordering::Relaxed);
         }

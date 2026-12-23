@@ -1,5 +1,7 @@
 //! Formatting helpers shared by the user interface, the reports and the logs.
 
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// "1.5 GB", "512 MB", "0 B". Binary multiples, as Windows shows them.
@@ -111,6 +113,51 @@ pub fn fmt_count(n: u64) -> String {
             out.push(',');
         }
         out.push(c);
+    }
+    out
+}
+
+/// Writes a file in one step: the old content stays until the new one is
+/// complete, so a crash or a full disk never leaves half a file behind.
+pub fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+    let mut temp = path.as_os_str().to_os_string();
+    temp.push(format!(".{}.tmp", std::process::id()));
+    let temp = PathBuf::from(temp);
+    let write = || {
+        let mut f = std::fs::File::create(&temp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&temp, path)
+    };
+    write().inspect_err(|_| {
+        let _ = std::fs::remove_file(&temp);
+    })
+}
+
+/// Keeps a copy of a damaged file next to it ("settings.damaged.json"),
+/// because the file itself is replaced at the next save.
+pub fn keep_damaged(path: &Path, bytes: &[u8]) {
+    let _ = std::fs::write(path.with_extension("damaged.json"), bytes);
+}
+
+/// Reads a JSON list. Entries of a damaged or cut-off file that can still be
+/// read are kept, and a copy of the damaged file stays in the folder.
+pub fn read_list<T: serde::de::DeserializeOwned>(path: &Path) -> Vec<T> {
+    let Ok(bytes) = std::fs::read(path) else { return Vec::new() };
+    if let Ok(list) = serde_json::from_slice(&bytes) {
+        return list;
+    }
+    keep_damaged(path, &bytes);
+    let separator = |b: &u8| !(b.is_ascii_whitespace() || matches!(b, b'[' | b','));
+    let mut out = Vec::new();
+    let mut rest = &bytes[..];
+    while let Some(start) = rest.iter().position(separator) {
+        rest = &rest[start..];
+        let mut values = serde_json::Deserializer::from_slice(rest).into_iter::<serde_json::Value>();
+        let Some(Ok(value)) = values.next() else { break };
+        rest = &rest[values.byte_offset()..];
+        out.extend(serde_json::from_value(value).ok());
     }
     out
 }
@@ -273,6 +320,29 @@ mod tests {
             let (y, m, d) = civil_from_days(days);
             assert_eq!(days_from_civil(y, m, d), days);
         }
+    }
+
+    #[test]
+    fn a_damaged_list_keeps_its_readable_entries() {
+        let dir = std::env::temp_dir().join(format!("diskforge-list-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("list.json");
+        assert!(read_list::<u32>(&path).is_empty());
+        write_atomic(&path, "[1, 2, 3]").unwrap();
+        assert_eq!(read_list::<u32>(&path), [1, 2, 3]);
+        assert!(!dir.join("list.damaged.json").exists());
+        // Cut off, one entry of the wrong kind.
+        std::fs::write(&path, "[1, \"x\", 3, {\"a\": ").unwrap();
+        assert_eq!(read_list::<u32>(&path), [1, 3]);
+        assert_eq!(std::fs::read(dir.join("list.damaged.json")).unwrap(), std::fs::read(&path).unwrap());
+        for junk in [&b"\0\0\0\0"[..], b"", b"{", b"\xff\xfe", b"]"] {
+            std::fs::write(&path, junk).unwrap();
+            assert!(read_list::<u32>(&path).is_empty());
+        }
+        // Only the finished file is left behind.
+        write_atomic(&path, "[]").unwrap();
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -836,10 +836,7 @@ pub fn runs_path() -> PathBuf {
 }
 
 pub fn load_runs(path: &Path) -> Vec<BenchRun> {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_default()
+    crate::util::read_list(path)
 }
 
 pub fn save_runs(path: &Path, runs: &[BenchRun]) -> Result<(), String> {
@@ -848,7 +845,7 @@ pub fn save_runs(path: &Path, runs: &[BenchRun]) -> Result<(), String> {
     }
     let start = runs.len().saturating_sub(100);
     let text = serde_json::to_string_pretty(&runs[start..]).map_err(|e| e.to_string())?;
-    std::fs::write(path, text).map_err(|e| format!("Could not save the results: {e}"))
+    crate::util::write_atomic(path, &text).map_err(|e| format!("Could not save the results: {e}"))
 }
 
 /// A run as plain text (also what "Copy" puts on the clipboard).

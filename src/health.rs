@@ -8,6 +8,9 @@ use crate::model::{Assessment, Drive, DriveKind, Health, Reason, SmartAttribute}
 use crate::smart::{self, *};
 use crate::util::{fmt_bytes, fmt_count, fmt_hours};
 
+/// How the reason about a drive's temperature starts.
+pub const HEAT_REASON: &str = "The temperature:";
+
 /// Hours a day a PC is assumed to be on when the history cannot tell.
 pub const ASSUMED_HOURS_PER_DAY: f64 = 8.0;
 
@@ -211,7 +214,7 @@ pub fn assess(d: &Drive, history: &[Snapshot], rated_tbw: Option<f64>, now: u64)
         let (sev, text) = smart::judge_temperature(t, &a.temp_range);
         if sev >= Health::Watch {
             status = status.worst(Health::Watch);
-            push(&mut reasons, Health::Watch, format!("The temperature: {text}."));
+            push(&mut reasons, Health::Watch, format!("{HEAT_REASON} {text}."));
         }
     }
 

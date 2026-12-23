@@ -19,7 +19,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_ERROR, NIIF_WARNING, NIM_ADD, NIM_DELETE,
+    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_ERROR, NIIF_INFO, NIIF_WARNING, NIM_ADD, NIM_DELETE,
     NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -44,6 +44,14 @@ pub enum TrayEvent {
     Exit,
 }
 
+/// The symbol of a notification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Note {
+    Info,
+    Warning,
+    Error,
+}
+
 struct State {
     tx: Sender<TrayEvent>,
     wake: Box<dyn Fn() + Send>,
@@ -53,7 +61,7 @@ struct State {
     /// Up to three characters drawn into the icon; empty = the program icon.
     value: String,
     tooltip: String,
-    pending: Vec<(String, String, bool)>,
+    pending: Vec<(String, String, Note)>,
     icon: isize,
     taskbar_created: u32,
 }
@@ -280,13 +288,17 @@ unsafe fn show_pending(window: HWND) {
     if !added {
         return;
     }
-    for (title, text, error) in items {
+    for (title, text, kind) in items {
         let mut data = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: window,
             uID: 1,
             uFlags: NIF_INFO,
-            dwInfoFlags: if error { NIIF_ERROR } else { NIIF_WARNING },
+            dwInfoFlags: match kind {
+                Note::Info => NIIF_INFO,
+                Note::Warning => NIIF_WARNING,
+                Note::Error => NIIF_ERROR,
+            },
             ..Default::default()
         };
         copy_wide(&mut data.szInfoTitle, &title);
@@ -468,6 +480,9 @@ impl Tray {
                         let _ = ready_tx.send(0);
                         return;
                     };
+                    // A copy running as administrator must still hear a normal
+                    // second start that asks it to show its window.
+                    let _ = ChangeWindowMessageFilterEx(window, sys::WM_SHOW_MAIN, MSGFLT_ALLOW, None);
                     let created = RegisterWindowMessageW(w!("TaskbarCreated"));
                     with_state(|s| s.taskbar_created = created);
                     let _ = ready_tx.send(window.0 as isize);
@@ -521,11 +536,10 @@ impl Tray {
     }
 
     /// Shows a Windows notification (only while the icon is visible).
-    /// `error` shows it with the error symbol instead of the warning one.
-    pub fn notify(&self, title: &str, text: &str, error: bool) {
+    pub fn notify(&self, title: &str, text: &str, kind: Note) {
         with_state(|s| {
             if s.pending.len() < 8 {
-                s.pending.push((title.to_string(), text.to_string(), error));
+                s.pending.push((title.to_string(), text.to_string(), kind));
             }
         });
         self.post(WM_NOTIFY_USER, 0);

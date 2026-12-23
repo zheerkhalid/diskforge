@@ -100,12 +100,44 @@ impl Settings {
     }
 
     pub fn load_from(path: &Path) -> Settings {
-        let mut s: Settings = std::fs::read_to_string(path)
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default();
+        Settings::load_reporting(path).0
+    }
+
+    /// Like [`Settings::load_from`]; the text says what was wrong with the
+    /// file. What cannot be used is replaced by defaults, everything else is
+    /// kept, and a copy of the damaged file stays in the folder.
+    pub fn load_reporting(path: &Path) -> (Settings, Option<String>) {
+        let bytes = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Settings::default(), None),
+            Err(e) => return (Settings::default(), Some(format!("The settings could not be read ({e}); defaults are used."))),
+        };
+        let (mut s, note) = match serde_json::from_slice::<Settings>(&bytes) {
+            Ok(s) => (s, None),
+            Err(_) => {
+                crate::util::keep_damaged(path, &bytes);
+                let s = match serde_json::from_slice(&bytes) {
+                    Ok(serde_json::Value::Object(found)) => Settings::salvage(found),
+                    _ => Settings::default(),
+                };
+                (s, Some("The settings file was damaged. What could not be read was reset; the old file was kept as settings.damaged.json.".to_string()))
+            }
+        };
         s.sanitize();
-        s
+        (s, note)
+    }
+
+    /// Takes over every field that is valid on its own.
+    fn salvage(found: serde_json::Map<String, serde_json::Value>) -> Settings {
+        let mut good = Settings::default();
+        for (key, value) in found {
+            let Ok(serde_json::Value::Object(mut all)) = serde_json::to_value(&good) else { break };
+            all.insert(key, value);
+            if let Ok(s) = serde_json::from_value(serde_json::Value::Object(all)) {
+                good = s;
+            }
+        }
+        good
     }
 
     pub fn save_to(&self, path: &Path) -> Result<(), String> {
@@ -113,7 +145,7 @@ impl Settings {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(path, json).map_err(|e| format!("Could not save settings: {e}"))
+        crate::util::write_atomic(path, &json).map_err(|e| format!("Could not save settings: {e}"))
     }
 
     pub fn path() -> PathBuf {
@@ -136,6 +168,20 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_bad_value_does_not_reset_the_rest() {
+        let dir = std::env::temp_dir().join(format!("diskforge-settings-bad-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        let text = r#"{"theme":"Purple","check_minutes":60,"rated_tbw":{"0123456789abcdef":600.0}}"#;
+        std::fs::write(&path, text).unwrap();
+        let (s, note) = Settings::load_reporting(&path);
+        assert_eq!((s.check_minutes, s.tbw_for("0123456789abcdef"), s.theme), (60, Some(600.0), ThemeChoice::Dark));
+        assert!(note.unwrap().contains("damaged"));
+        assert_eq!(std::fs::read_to_string(dir.join("settings.damaged.json")).unwrap(), text);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn round_trip_and_tolerant_loading() {

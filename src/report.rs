@@ -166,7 +166,7 @@ fn text(scan: &Scan, mask: bool, generated: u64, fahrenheit: bool) -> String {
         env!("CARGO_PKG_VERSION"),
         local_datetime(generated),
         if mask { "Serial numbers and volume names are hidden." } else { "Serial numbers and volume names are shown." },
-        scan.worst().label()
+        scan.overall()
     );
     if let Some(trim) = scan.trim_enabled {
         t.push_str(&format!("TRIM: {}\n", if trim { "Windows sends it to SSDs" } else { "switched off in Windows" }));
@@ -275,7 +275,7 @@ footer{margin-top:40px;color:#6f808c;font-size:13px}
     h.push_str(&format!(
         "<div class=\"card\">Overall: <span class=\"pill {}\">{}</span> &nbsp; {} drive{}{}</div>",
         status_class(worst),
-        worst.label(),
+        scan.overall(),
         scan.drives.len(),
         if scan.drives.len() == 1 { "" } else { "s" },
         match scan.trim_enabled {

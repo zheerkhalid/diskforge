@@ -18,6 +18,10 @@ impl App {
         } else {
             let worst = scan.worst();
             match worst {
+                Health::Good if scan.unknown() > 0 => {
+                    let (n, bad) = (scan.drives.len() - scan.unknown(), scan.unknown());
+                    format!("{n} drive{} healthy. The health of {bad} could not be read.", if n == 1 { " looks" } else { "s look" })
+                }
                 Health::Good => format!("All {} drive{} look healthy.", scan.drives.len(), if scan.drives.len() == 1 { "" } else { "s" }),
                 Health::Unknown => "DiskForge could not read the health of every drive.".into(),
                 _ => {

@@ -4,6 +4,7 @@
 //! The drive is opened for reading only. Nothing is ever written, so the
 //! scan cannot repair, remap or damage anything; it only looks.
 
+use crate::model::Partition;
 use crate::util::wide;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -72,15 +73,100 @@ pub struct ScanResult {
     pub seconds: f64,
     pub cancelled: bool,
     pub error: String,
+    /// The drive's partitions, to say where a problem lies.
+    #[serde(default)]
+    pub partitions: Vec<Partition>,
+}
+
+/// Neighbouring blocks that were slow or could not be read.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Area {
+    /// First byte on the drive and the byte after the last.
+    pub from: u64,
+    pub to: u64,
+    pub speed: Speed,
+    /// The slowest block that could be read, in milliseconds.
+    pub slowest_ms: Option<u16>,
+    /// "D:", "EFI system partition" or "outside any partition".
+    pub place: String,
+}
+
+/// The range to scan on a drive of `size` bytes: from `start_gb`, `length_gb`
+/// long (0 = to the end). Whole blocks, except that the end of the drive is
+/// always reached.
+pub fn range(size: u64, start_gb: u32, length_gb: u32) -> (u64, u64) {
+    let start = (u64::from(start_gb) * 1_000_000_000).min(size) / BLOCK * BLOCK;
+    let rest = size - start;
+    let length = (u64::from(length_gb) * 1_000_000_000).div_ceil(BLOCK) * BLOCK;
+    (start, if length_gb == 0 { rest } else { length.min(rest) })
+}
+
+fn place(partitions: &[Partition], from: u64, to: u64) -> String {
+    let mut names: Vec<String> = Vec::new();
+    for p in partitions.iter().filter(|p| p.offset < to && p.offset.saturating_add(p.size) > from) {
+        let name = if p.letter.is_empty() { format!("{} partition", p.kind) } else { p.letter.clone() };
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    if names.is_empty() {
+        "outside any partition".into()
+    } else {
+        names.join(", ")
+    }
 }
 
 impl ScanResult {
+    /// Bytes covered by the blocks so far (the last block of a drive can be
+    /// shorter than the others).
+    pub fn scanned_bytes(&self) -> u64 {
+        (self.blocks.len() as u64 * BLOCK).min(self.length)
+    }
+
+    /// Everything slow or unreadable, in the order of the drive. Neighbours
+    /// are one area; unreadable blocks are kept apart from slow ones.
+    pub fn problem_areas(&self) -> Vec<Area> {
+        let mut out: Vec<Area> = Vec::new();
+        for (i, &ms) in self.blocks.iter().enumerate() {
+            let speed = Speed::of(ms);
+            if speed < Speed::Slow {
+                continue;
+            }
+            let from = self.start + i as u64 * BLOCK;
+            let to = (from + BLOCK).min(self.start + self.length);
+            let bad = speed == Speed::Unreadable;
+            match out.last_mut() {
+                Some(a) if a.to == from && (a.speed == Speed::Unreadable) == bad => {
+                    a.to = to;
+                    a.speed = a.speed.max(speed);
+                    a.slowest_ms = a.slowest_ms.max((!bad).then_some(ms));
+                }
+                _ => out.push(Area { from, to, speed, slowest_ms: (!bad).then_some(ms), place: String::new() }),
+            }
+        }
+        for a in &mut out {
+            a.place = place(&self.partitions, a.from, a.to);
+        }
+        out
+    }
+
+    /// The problem areas as a table for a spreadsheet.
+    pub fn areas_csv(&self) -> String {
+        let mut t = String::from("First byte,Last byte,Size in bytes,Result,Slowest block (ms),Where\r\n");
+        for a in self.problem_areas() {
+            let ms = a.slowest_ms.map(|m| m.to_string()).unwrap_or_default();
+            let result = if a.speed == Speed::Unreadable { "could not be read" } else { "slow" };
+            t.push_str(&format!("{},{},{},{result},{ms},\"{}\"\r\n", a.from, a.to - 1, a.to - a.from, a.place.replace('"', "\"\"")));
+        }
+        t
+    }
+
     pub fn count(&self, speed: Speed) -> usize {
         self.blocks.iter().filter(|&&b| Speed::of(b) == speed).count()
     }
 
     pub fn average_mb_s(&self) -> f64 {
-        let bytes = self.blocks.len() as f64 * BLOCK as f64;
+        let bytes = self.scanned_bytes() as f64;
         if self.seconds > 0.0 {
             bytes / self.seconds / 1e6
         } else {
@@ -100,7 +186,7 @@ impl ScanResult {
         let bad = self.count(Speed::Unreadable);
         let very = self.count(Speed::VerySlow);
         let slow = self.count(Speed::Slow);
-        let scanned = crate::util::fmt_bytes(self.blocks.len() as u64 * BLOCK);
+        let scanned = crate::util::fmt_bytes(self.scanned_bytes());
         let mut text = if bad > 0 {
             format!(
                 "{bad} block{} of {scanned} could not be read. Files stored there may be damaged: back up your data and check the drive's health.",
@@ -119,6 +205,9 @@ impl ScanResult {
         };
         if self.cancelled {
             text.push_str(" The scan was stopped before the end.");
+        }
+        if !self.error.is_empty() {
+            text.push_str(" The scan ended early.");
         }
         text
     }
@@ -188,8 +277,15 @@ fn open_read_only(path: &str) -> Result<Reader, String> {
     })
 }
 
-/// One timed read at `offset`. Returns milliseconds, or `UNREADABLE`.
-fn read_block(r: &Reader, buf: &mut Aligned, offset: u64, len: usize) -> u16 {
+/// Errors that mean the drive itself is gone, not that a block is bad:
+/// invalid handle, not ready, device not there, volume changed, media
+/// changed, no media, not connected, removed, no such device.
+fn drive_is_gone(code: u32) -> bool {
+    matches!(code & 0xFFFF, 6 | 21 | 55 | 433 | 1006 | 1110 | 1112 | 1167 | 1617) && code >> 16 == 0x8007
+}
+
+/// One timed read at `offset`. Returns milliseconds, or the error code.
+fn read_block(r: &Reader, buf: &mut Aligned, offset: u64, len: usize) -> Result<u16, u32> {
     let mut ov = OVERLAPPED::default();
     ov.Anonymous.Anonymous.Offset = offset as u32;
     ov.Anonymous.Anonymous.OffsetHigh = (offset >> 32) as u32;
@@ -197,20 +293,21 @@ fn read_block(r: &Reader, buf: &mut Aligned, offset: u64, len: usize) -> u16 {
     let started = Instant::now();
     // SAFETY: a synchronous handle: the read completes before the call
     // returns; the buffer holds `len` bytes.
-    let ok = unsafe {
+    let read = unsafe {
         let slice = std::slice::from_raw_parts_mut(buf.0, len.min(buf.1));
         ReadFile(r.0, Some(slice), Some(&mut n), Some(&mut ov))
+    };
+    read.map_err(|e| e.code().0 as u32)?;
+    if (n as usize) < len {
+        return Err(0);
     }
-    .is_ok();
-    if !ok || (n as usize) < len {
-        return UNREADABLE;
-    }
-    started.elapsed().as_millis().min(u128::from(UNREADABLE - 1)) as u16
+    Ok(started.elapsed().as_millis().min(u128::from(UNREADABLE - 1)) as u16)
 }
 
-/// Scans `length` bytes from `start` of `path`, read-only. `start` and
-/// `length` are rounded to whole blocks. A read error is tried once more
-/// before the block is marked unreadable.
+/// Scans `length` bytes from `start` of `path`, read-only (see [`range`]).
+/// A read error is tried once more before the block is marked unreadable;
+/// when the drive itself has gone, the scan ends with an error instead of
+/// calling everything that is left unreadable.
 pub fn scan(
     path: &str,
     drive_label: &str,
@@ -220,7 +317,7 @@ pub fn scan(
     progress: &Arc<Mutex<ScanProgress>>,
 ) -> ScanResult {
     let start = start / BLOCK * BLOCK;
-    let length = length / BLOCK * BLOCK;
+    let length = length / 512 * 512;
     let mut result = ScanResult {
         time: crate::util::now_unix(),
         drive: drive_label.to_string(),
@@ -246,21 +343,27 @@ pub fn scan(
         result.error = "Not enough memory.".into();
         return result;
     };
-    let count = length / BLOCK;
+    let count = length.div_ceil(BLOCK);
     for i in 0..count {
         if stop.load(Ordering::Relaxed) {
             result.cancelled = true;
             break;
         }
         let offset = start + i * BLOCK;
-        let mut ms = read_block(&reader, &mut buf, offset, BLOCK as usize);
-        if ms == UNREADABLE {
-            ms = read_block(&reader, &mut buf, offset, BLOCK as usize);
-        }
+        let len = BLOCK.min(start + length - offset) as usize;
+        let read = read_block(&reader, &mut buf, offset, len).or_else(|_| read_block(&reader, &mut buf, offset, len));
+        let ms = match read {
+            Ok(ms) => ms,
+            Err(code) if drive_is_gone(code) => {
+                result.error = "The drive was disconnected or stopped answering, so the scan ended there. Connect it again and start a new scan from that position.".into();
+                break;
+            }
+            Err(_) => UNREADABLE,
+        };
         result.blocks.push(ms);
         if let Ok(mut p) = progress.lock() {
             p.blocks.push(ms);
-            p.done_bytes = (i + 1) * BLOCK;
+            p.done_bytes = ((i + 1) * BLOCK).min(length);
         }
     }
     result.seconds = began.elapsed().as_secs_f64();
@@ -304,8 +407,61 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_drive_is_not_a_bad_block() {
+        // Not connected, no such device, not ready.
+        for code in [0x8007_048F, 0x8007_01B1, 0x8007_0015] {
+            assert!(drive_is_gone(code), "{code:x}");
+        }
+        // CRC error, I/O device error, sector not found, end of file.
+        for code in [0x8007_0017, 0x8007_045D, 0x8007_001B, 0x8007_0026, 0] {
+            assert!(!drive_is_gone(code), "{code:x}");
+        }
+    }
+
+    #[test]
+    fn the_range_reaches_the_end_of_the_drive() {
+        let size = 500_107_862_016;
+        assert_eq!(range(size, 0, 0), (0, size));
+        let (start, length) = range(size, 499, 10);
+        assert_eq!((start % BLOCK, start + length), (0, size));
+        let (start, length) = range(size, 3, 1);
+        assert!(start <= 3_000_000_000 && start + length >= 4_000_000_000);
+        assert_eq!((start % BLOCK, length % BLOCK), (0, 0));
+        assert_eq!(range(size, 900, 1).1, size % BLOCK, "a start past the end");
+        assert_eq!(range(0, 0, 0), (0, 0));
+    }
+
+    #[test]
+    fn problem_areas_say_where_they_are() {
+        let part = |letter: &str, kind: &str, offset, size| Partition { letter: letter.into(), kind: kind.into(), offset, size, ..Default::default() };
+        let mut blocks = vec![1u16; 10];
+        blocks[2] = 200;
+        blocks[3] = 700;
+        blocks[4] = UNREADABLE;
+        blocks[5] = UNREADABLE;
+        blocks[9] = 600;
+        let r = ScanResult {
+            start: 10 * BLOCK,
+            length: 9 * BLOCK + 512,
+            blocks,
+            partitions: vec![part("D:", "Basic data", 0, 14 * BLOCK), part("", "Recovery", 14 * BLOCK, 2 * BLOCK)],
+            ..Default::default()
+        };
+        let a = r.problem_areas();
+        assert_eq!(a.len(), 3);
+        assert_eq!((a[0].from, a[0].to, a[0].speed, a[0].slowest_ms), (12 * BLOCK, 14 * BLOCK, Speed::VerySlow, Some(700)));
+        assert_eq!(a[0].place, "D:");
+        assert_eq!((a[1].speed, a[1].slowest_ms, a[1].place.as_str()), (Speed::Unreadable, None, "Recovery partition"));
+        assert_eq!((a[2].to - a[2].from, a[2].place.as_str()), (512, "outside any partition"));
+        let csv = r.areas_csv();
+        assert_eq!(csv.lines().count(), 4);
+        assert!(csv.contains(",could not be read,,\"Recovery partition\""), "{csv}");
+        assert!(ScanResult { blocks: vec![1; 5], length: 5 * BLOCK, ..Default::default() }.problem_areas().is_empty());
+    }
+
+    #[test]
     fn summaries() {
-        let mut r = ScanResult { blocks: vec![1; 100], seconds: 1.0, ..Default::default() };
+        let mut r = ScanResult { blocks: vec![1; 100], length: 100 * BLOCK, seconds: 1.0, ..Default::default() };
         assert!(r.summary().contains("without delay"));
         assert!((r.average_mb_s() - 104.8576).abs() < 1e-6);
         r.blocks[5] = 200;
@@ -353,6 +509,11 @@ mod tests {
         assert_eq!(r.blocks.len(), 2);
         assert_eq!(r.count(Speed::Unreadable), 0);
         assert_eq!(progress.lock().unwrap().done_bytes, 2 * BLOCK);
+        // The end of a drive that is not a whole number of blocks is read too.
+        let odd = dir.join("odd.bin");
+        std::fs::write(&odd, vec![7u8; BLOCK as usize + 4096]).unwrap();
+        let r = scan(&odd.to_string_lossy(), "test", 0, BLOCK + 4096, &stop, &progress);
+        assert_eq!((r.blocks.len(), r.count(Speed::Unreadable), r.scanned_bytes()), (2, 0, BLOCK + 4096));
         // Reading past the end is reported as unreadable, not as a crash.
         let r = scan(&path.to_string_lossy(), "test", 3 * BLOCK, 2 * BLOCK, &stop, &progress);
         assert_eq!(r.blocks, vec![r.blocks[0], UNREADABLE]);

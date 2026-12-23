@@ -1,6 +1,6 @@
 [package]
 name = "diskforge"
-version = "1.0.2"
+version = "1.1.0"
 edition = "2021"
 rust-version = "1.88"
 description = "Drive health, performance and everything else about your storage, in plain language"

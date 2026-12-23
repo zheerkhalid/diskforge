@@ -872,6 +872,7 @@ fn read_drive(
     d.model = descriptor.model;
     d.firmware = descriptor.firmware;
     d.serial = descriptor.serial;
+    d.windows_id = windows_id(&d.model, &d.serial);
     d.removable = descriptor.removable;
     d.bus = bus_name(bus).to_string();
 
@@ -973,6 +974,20 @@ fn read_drive(
         d.rotation_rpm = Some(0);
     }
     Some(d)
+}
+
+fn windows_id(model: &str, serial: &str) -> String {
+    format!("{model}|{serial}")
+}
+
+/// True when disk number `d.index` is still the drive that was read as `d`:
+/// Windows gives the number of a removed drive to the next one plugged in.
+pub fn still_there(d: &Drive) -> bool {
+    let Ok(handle) = open_device(&drive_path(d.index), 0) else { return false };
+    let now = query_property(&handle, PROPERTY_DEVICE, 1024)
+        .and_then(|b| parse_device_descriptor(&b))
+        .unwrap_or_default();
+    windows_id(&now.model, &now.serial) == d.windows_id && disk_size(&handle).0 == d.size_bytes
 }
 
 /// What Windows' storage management reports per disk number: spindle speed

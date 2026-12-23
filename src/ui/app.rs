@@ -9,7 +9,7 @@ use crate::model::{DiskSample, Health, Scan};
 use crate::monitor::Monitor;
 use crate::settings::Settings;
 use crate::sys;
-use crate::tray::{Tray, TrayEvent};
+use crate::tray::{Note, Tray, TrayEvent};
 use eframe::egui::{
     self, vec2, Align, Align2, Color32, CornerRadius, Frame, Key, Layout, Margin, Rect, RichText,
     Sense, Stroke, TextureHandle, Ui,
@@ -139,7 +139,7 @@ pub struct App {
     pub(super) toasts: Vec<Toast>,
     pub(super) logo: Option<TextureHandle>,
     pub(super) hwnd: isize,
-    tray: Option<Tray>,
+    pub(super) tray: Option<Tray>,
     tray_rx: Receiver<TrayEvent>,
     pub(super) exiting: bool,
     hide_frames: u8,
@@ -180,7 +180,8 @@ impl App {
     fn new(cc: &eframe::CreationContext<'_>, options: Options, icon: egui::IconData) -> Self {
         let ctx = &cc.egui_ctx;
         theme::install(ctx);
-        let mut settings = if options.demo { Settings::default() } else { Settings::load() };
+        let (mut settings, damaged) =
+            if options.demo { (Settings::default(), None) } else { Settings::load_reporting(&Settings::path()) };
         if options.demo {
             // The invented system drive has its rated endurance filled in.
             if let Some(d) = crate::demo::drives().first() {
@@ -241,6 +242,9 @@ impl App {
             sys::cloak_window(app.hwnd);
             app.hide_frames = 3;
         }
+        if let Some(text) = damaged {
+            app.toast(text, true);
+        }
         app.refresh_data();
         app.apply_view(options.view.as_deref().unwrap_or("overview"));
         app
@@ -272,7 +276,8 @@ impl App {
     }
 
     fn refresh_data(&mut self) {
-        let Ok(s) = self.monitor.shared.lock() else { return };
+        let Ok(mut s) = self.monitor.shared.lock() else { return };
+        let error = s.last_error.take();
         if !Arc::ptr_eq(&s.scan, &self.data.scan) || s.scanning != self.data.scanning || s.events.len() != self.data.events.len() {
             self.data.scan = s.scan.clone();
             self.data.scanned = s.scanned;
@@ -283,6 +288,10 @@ impl App {
         if s.activity_tick != self.data.activity_tick || self.data.activity.is_empty() {
             self.data.activity = s.activity.clone();
             self.data.activity_tick = s.activity_tick;
+        }
+        drop(s);
+        if let Some(e) = error {
+            self.toast(e, true);
         }
     }
 
@@ -328,9 +337,11 @@ impl App {
         }
         let close_requested = ctx.input(|i| i.viewport().close_requested());
         if close_requested && !self.exiting && self.settings.close_to_tray && self.settings.tray_icon && self.tray.is_some() {
-            if self.st.busy() {
-                // A running test is stopped rather than left running unseen.
-                self.st.stop_all();
+            // A speed test is stopped rather than left running unseen. A
+            // surface scan can take hours and only reads: it goes on.
+            self.st.stop_bench();
+            if let (true, Some(tray)) = (self.st.surface.is_some(), &self.tray) {
+                tray.notify("The surface scan goes on", "DiskForge keeps scanning in the notification area and tells you when it is done.", Note::Info);
             }
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             sys::hide_window(self.hwnd);
@@ -505,7 +516,7 @@ impl App {
                         let n = self.data.scan.drives.len();
                         widgets::badge(
                             ui,
-                            &format!("{} drive{} · {}", n, if n == 1 { "" } else { "s" }, worst.label()),
+                            &format!("{} drive{} · {}", n, if n == 1 { "" } else { "s" }, self.data.scan.overall()),
                             health_color(ui, worst),
                         );
                     }

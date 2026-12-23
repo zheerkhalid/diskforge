@@ -8,10 +8,11 @@ use super::widgets;
 use crate::bench::{self, Op, TestSpec};
 use crate::model::DiskSample;
 use crate::settings::BENCH_SIZES_MB;
+use crate::tray::Note;
 use crate::surface::{self, ScanProgress, Speed, BLOCK};
 use crate::util::{fmt_bytes, fmt_count, fmt_rate, local_datetime};
 use eframe::egui::{self, vec2, Align, Color32, Layout, RichText, ScrollArea, Ui};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 impl App {
@@ -338,7 +339,9 @@ impl App {
             self.st.bench_runs.remove(i);
             self.st.bench_selected = usize::MAX;
             if !self.demo {
-                let _ = bench::save_runs(&bench::runs_path(), &self.st.bench_runs);
+                if let Err(e) = bench::save_runs(&bench::runs_path(), &self.st.bench_runs) {
+                    self.toast(e, true);
+                }
             }
         }
     }
@@ -392,21 +395,21 @@ impl App {
                     } else if widgets::primary_button(ui, &Icon::PLAY.with("Start the scan"), self.elevated && d.size_bytes > 0).clicked() {
                         self.start_surface(&d);
                     }
-                    ui.label(
-                        RichText::new("Only reads. Nothing is written, repaired or moved, so the scan cannot harm data. A whole hard disk takes hours; you can stop at any time.")
+                    ui.add(egui::Label::new(
+                        RichText::new("Only reads. Nothing is written, repaired or moved, so the scan cannot harm data. A whole hard disk takes hours; you can stop at any time, and closing the window to the notification area lets it go on.")
                             .size(12.5)
                             .color(p.muted),
-                    );
+                    ).wrap());
                 });
             });
             ui.add_space(10.0);
             let (blocks, total_blocks, start, finished): (Vec<u16>, u64, u64, Option<surface::ScanResult>) = match &self.st.surface {
                 Some(job) => {
                     let g = job.progress.lock().map(|g| (g.blocks.clone(), g.total_bytes)).unwrap_or_default();
-                    (g.0, g.1 / BLOCK, u64::from(self.st.surface_start_gb) * 1_000_000_000, None)
+                    (g.0, g.1.div_ceil(BLOCK), u64::from(self.st.surface_start_gb) * 1_000_000_000, None)
                 }
                 None => match &self.st.surface_result {
-                    Some(r) => (r.blocks.clone(), r.length / BLOCK, r.start, Some(r.clone())),
+                    Some(r) => (r.blocks.clone(), r.length.div_ceil(BLOCK), r.start, Some(r.clone())),
                     None => (Vec::new(), 0, 0, None),
                 },
             };
@@ -479,7 +482,67 @@ impl App {
                     }
                 }
             });
+            if let Some(r) = &self.st.surface_result {
+                let areas = r.problem_areas();
+                if !running && !areas.is_empty() {
+                    let csv = self.problem_areas_ui(ui, &areas).then(|| (r.areas_csv(), r.time));
+                    if let Some((csv, time)) = csv {
+                        self.save_areas(&csv, time);
+                    }
+                }
+            }
         });
+    }
+
+    /// The list of slow and unreadable areas. True when "Save as CSV" was
+    /// clicked.
+    fn problem_areas_ui(&self, ui: &mut Ui, areas: &[surface::Area]) -> bool {
+        const SHOWN: usize = 50;
+        let p = pal(ui);
+        let mut save = false;
+        ui.add_space(10.0);
+        widgets::card(ui, |ui| {
+            ui.horizontal(|ui| {
+                widgets::section(ui, "Problem areas");
+                ui.label(RichText::new("Where the slow and unreadable parts are.").color(p.muted));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    save = widgets::icon_button(ui, Icon::EXPORT, "Save as CSV").clicked();
+                });
+            });
+            ui.add_space(4.0);
+            egui::Grid::new("surface-areas").num_columns(4).spacing(vec2(26.0, 6.0)).striped(true).show(ui, |ui| {
+                for h in ["Position", "Size", "Result", "Where"] {
+                    ui.label(RichText::new(h).size(12.5).color(p.faint));
+                }
+                ui.end_row();
+                // Unreadable ones first: they matter most.
+                let mut order: Vec<&surface::Area> = areas.iter().collect();
+                order.sort_by_key(|a| (a.speed != Speed::Unreadable, a.from));
+                for a in order.into_iter().take(SHOWN) {
+                    ui.label(format!("{:.3} GB", a.from as f64 / (1u64 << 30) as f64));
+                    ui.label(fmt_bytes(a.to - a.from));
+                    match a.slowest_ms {
+                        Some(ms) => ui.label(RichText::new(format!("slow, up to {ms} ms")).color(p.warn)),
+                        None => ui.label(RichText::new("could not be read").color(p.danger)),
+                    };
+                    ui.label(&a.place);
+                    ui.end_row();
+                }
+            });
+            if areas.len() > SHOWN {
+                ui.label(RichText::new(format!("and {} more: save the list to see all.", areas.len() - SHOWN)).size(12.5).color(p.faint));
+            }
+        });
+        save
+    }
+
+    fn save_areas(&mut self, csv: &str, time: u64) {
+        let name = format!("DiskForge problem areas {}.csv", crate::util::file_stamp(time));
+        let Some(path) = rfd::FileDialog::new().set_title("Save the list").set_file_name(name).add_filter("CSV", &["csv"]).save_file() else { return };
+        match std::fs::write(&path, csv) {
+            Ok(()) => self.toast("List saved.", false),
+            Err(e) => self.toast(format!("Could not save: {e}"), true),
+        }
     }
 
     fn start_surface(&mut self, d: &crate::model::Drive) {
@@ -487,17 +550,32 @@ impl App {
             self.toast("Demo mode: the scan does not run. The map shown is invented.", false);
             return;
         }
-        let start = (u64::from(self.st.surface_start_gb) * 1_000_000_000).min(d.size_bytes);
         let (gb, _) = SURFACE_LENGTHS[self.st.surface_length.min(SURFACE_LENGTHS.len() - 1)];
-        let length = if gb == 0 { d.size_bytes - start } else { (u64::from(gb) * 1_000_000_000).min(d.size_bytes - start) };
+        let (start, length) = surface::range(d.size_bytes, self.st.surface_start_gb, gb);
+        if !crate::collect::drives::still_there(d) {
+            self.toast("This drive was removed or replaced by another one. Reading the drives again...", true);
+            self.monitor.check_now();
+            return;
+        }
         let path = format!("\\\\.\\PhysicalDrive{}", d.index);
         let label = format!("{} · {}", d.disk_name(), d.title());
         let progress = Arc::new(Mutex::new(ScanProgress::default()));
         let stop = Arc::new(AtomicBool::new(false));
         let (p2, s2) = (progress.clone(), stop.clone());
+        let (tray, visible, partitions) = (self.tray.clone(), self.monitor.ui_visible.clone(), d.partitions.clone());
         let handle = std::thread::Builder::new()
             .name("diskforge-surface".into())
-            .spawn(move || surface::scan(&path, &label, start, length, &s2, &p2))
+            .spawn(move || {
+                let mut r = surface::scan(&path, &label, start, length, &s2, &p2);
+                r.partitions = partitions;
+                // Finished while the window is in the notification area.
+                if let (false, false, Some(tray)) = (r.cancelled, visible.load(Ordering::Relaxed), &tray) {
+                    let bad = !r.error.is_empty() || r.count(Speed::Unreadable) > 0;
+                    let text = if r.error.is_empty() { r.summary() } else { r.error.clone() };
+                    tray.notify(&format!("Surface scan of {} finished", r.drive), &text, if bad { Note::Warning } else { Note::Info });
+                }
+                r
+            })
             .ok();
         self.st.surface_result = None;
         self.st.surface = Some(Job { progress, stop, handle });

@@ -232,7 +232,17 @@ impl App {
                             self.toast(e, true);
                         }
                     }
-                    if widgets::danger_button(ui, "Delete the health history", !self.demo).clicked() {
+                    // Months of readings: a second click within a few seconds.
+                    let armed = self.st.delete_armed.is_some_and(|t| t.elapsed().as_secs() < 6);
+                    if armed {
+                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+                    }
+                    let label = if armed { "Click again to delete it for good" } else { "Delete the health history" };
+                    let clicked = widgets::danger_button(ui, label, !self.demo).clicked();
+                    if clicked {
+                        self.st.delete_armed = (!armed).then(std::time::Instant::now);
+                    }
+                    if clicked && armed {
                         match crate::history::Store::new(&crate::sys::app_dir()).clear() {
                             Ok(()) => {
                                 self.monitor.clear_events();

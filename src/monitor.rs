@@ -6,7 +6,7 @@ use crate::collect::drives;
 use crate::history::{self, Event, Snapshot, Store};
 use crate::model::{DiskSample, Drive, Health, Scan};
 use crate::settings::Settings;
-use crate::tray::Tray;
+use crate::tray::{Note, Tray};
 use crate::util::{fmt_temp, now_unix};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -190,7 +190,7 @@ fn update_tray(tray: &Arc<Mutex<Option<Tray>>>, scan: &Scan, c: &Config) {
             _ => String::new(),
         }
     };
-    let mut tip = format!("DiskForge: {}", if scan.drives.is_empty() { "no drives" } else { worst.label() });
+    let mut tip = format!("DiskForge: {}", if scan.drives.is_empty() { "no drives".to_string() } else { scan.overall() });
     for d in scan.drives.iter().take(4) {
         let temp = d
             .assessment
@@ -220,6 +220,7 @@ fn health_loop(
     // What each drive looked like at the previous check, so that an alert
     // is raised once and not at every check.
     let mut last_seen: HashMap<String, Snapshot> = HashMap::new();
+    let mut save_failed = false;
     while !stop.load(Ordering::Relaxed) {
         let c = config.lock().map(|c| c.clone()).ok();
         let Some(c) = c else { break };
@@ -241,13 +242,17 @@ fn health_loop(
         let mut scan = drives::scan_with(elevated, &skip);
         for d in &mut scan.drives {
             if d.asleep {
-                if let Some(prev) = before.drives.iter().find(|p| p.index == d.index && p.size_bytes == d.size_bytes) {
-                    carry_over(d, prev);
+                match same_drive(&before, d) {
+                    Some(prev) => carry_over(d, prev),
+                    // Another drive has this number now: read it at once.
+                    None => check_now.store(true, Ordering::Relaxed),
                 }
             }
         }
         let now = now_unix();
         let mut new_events: Vec<Event> = Vec::new();
+        let mut save_error: Option<String> = None;
+        let told: Vec<Event> = shared.lock().map(|s| s.events.clone()).unwrap_or_default();
         let mut histories = HashMap::new();
         for d in &mut scan.drives {
             let key = d.key();
@@ -264,16 +269,16 @@ fn health_loop(
             last_seen.insert(key.clone(), snap.clone());
             let mut all = past;
             if c.keep_history {
-                if let Ok((_, written)) = store.record(&key, &snap) {
-                    if written {
-                        all.push(snap.clone());
-                    }
+                match store.record(&key, &snap) {
+                    Ok((_, true)) => all.push(snap.clone()),
+                    Ok(_) => {}
+                    Err(e) => save_error = Some(format!("The health history could not be saved: {e}")),
                 }
             }
             if let Some(prev) = previous {
                 let reason = d.assessment.reasons.first().map(|r| r.text.as_str());
                 for (severity, title, text) in history::compare(&prev, &snap, &d.assessment.temp_range, reason) {
-                    if !c.notify_temperature && (title.starts_with("Too hot") || title.starts_with("Running hot")) {
+                    if !c.notify_temperature && history::is_heat(&title) || history::heat_told_already(&told, &key, &title, now) {
                         continue;
                     }
                     new_events.push(Event {
@@ -292,7 +297,7 @@ fn health_loop(
             if let Some(t) = guard.as_ref() {
                 if c.notifications {
                     for e in new_events.iter().take(3) {
-                        t.notify(&format!("{}: {}", short_drive(&e.drive), e.title), &e.text, e.severity >= Health::ReplaceSoon);
+                        t.notify(&format!("{}: {}", short_drive(&e.drive), e.title), &e.text, if e.severity >= Health::ReplaceSoon { Note::Error } else { Note::Warning });
                     }
                 }
             }
@@ -300,8 +305,15 @@ fn health_loop(
         if let Ok(mut s) = shared.lock() {
             s.events.extend(new_events.iter().cloned());
             if !new_events.is_empty() {
-                let _ = store.save_events(&s.events);
+                if let Err(e) = store.save_events(&s.events) {
+                    save_error = Some(format!("The alerts could not be saved: {e}"));
+                }
             }
+            // Told once, not at every check.
+            if save_error.is_some() && !save_failed {
+                s.last_error = save_error.clone();
+            }
+            save_failed = save_error.is_some();
             let start = s.events.len().saturating_sub(history::MAX_EVENTS);
             s.events.drain(..start);
             s.histories = histories;
@@ -323,6 +335,15 @@ pub fn sleep_candidates(previous: &Scan) -> Vec<u32> {
         .filter(|d| d.media == "HDD" && !d.attributes.is_empty())
         .map(|d| d.index)
         .collect()
+}
+
+/// The drive `now` as it was at the previous check, or `None` when another
+/// drive has taken its number since.
+pub fn same_drive<'a>(previous: &'a Scan, now: &Drive) -> Option<&'a Drive> {
+    previous
+        .drives
+        .iter()
+        .find(|p| p.index == now.index && p.size_bytes == now.size_bytes && p.windows_id == now.windows_id)
 }
 
 /// Label of the information row on a drive left asleep.
@@ -414,6 +435,9 @@ mod tests {
             partition_style: "GPT".into(),
             ..Default::default()
         };
+        assert!(same_drive(&scan, &now).is_some());
+        let other = Drive { windows_id: "another|drive".into(), ..now.clone() };
+        assert!(same_drive(&scan, &other).is_none(), "same number and size, but not the same drive");
         carry_over(&mut now, &previous);
         assert!(now.asleep);
         assert_eq!(now.attributes, previous.attributes);

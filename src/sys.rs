@@ -90,8 +90,8 @@ pub fn restart_as_admin() -> Result<(), String> {
     }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     // This copy is still running while the elevated one starts: tell the new
-    // one not to hand over to it.
-    shell_execute("runas", &exe.to_string_lossy(), NEW_INSTANCE_FLAG)
+    // one to wait for it instead of handing over to it.
+    shell_execute("runas", &exe.to_string_lossy(), TAKE_OVER_FLAG)
 }
 
 // ----------------------------------------------------------------------------------
@@ -100,6 +100,10 @@ pub fn restart_as_admin() -> Result<(), String> {
 
 /// Command-line switch that starts a second copy on purpose.
 pub const NEW_INSTANCE_FLAG: &str = "--new-instance";
+/// Internal switch of "Restart as administrator": wait for the copy that is
+/// closing, then become the one running copy.
+pub const TAKE_OVER_FLAG: &str = "--take-over";
+const ONE_COPY: &str = "Local\\DiskForge.OneCopy";
 /// Posted to the tray thread's window to bring the main window up.
 pub const WM_SHOW_MAIN: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 6;
 
@@ -128,21 +132,61 @@ pub fn startup_decision(exists: bool, quiet: bool, shown: bool) -> Startup {
     }
 }
 
+/// Claims the name that marks a running copy. The bool says whether another
+/// copy holds it already.
+fn claim_name(name: &str) -> (Option<HANDLE>, bool) {
+    use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows::Win32::System::Threading::CreateMutexW;
+    let name = wide(name);
+    // SAFETY: a NUL-terminated name that outlives the call.
+    unsafe {
+        match CreateMutexW(None, false, PCWSTR(name.as_ptr())) {
+            Ok(handle) => (Some(handle), GetLastError() == ERROR_ALREADY_EXISTS),
+            // The copy that holds it runs as administrator and this one does
+            // not: Windows refuses even to open the name.
+            Err(e) => (None, e.code().0 as u32 == 0x8007_0005),
+        }
+    }
+}
+
+/// Waits (a few seconds at most) until the copy that started this one has
+/// closed, then holds the name for the life of this process.
+pub fn take_over() {
+    take_name(ONE_COPY, std::time::Duration::from_secs(15));
+}
+
+fn take_name(name: &str, patience: std::time::Duration) -> bool {
+    let until = std::time::Instant::now() + patience;
+    loop {
+        let (handle, exists) = claim_name(name);
+        // When waiting is over, holding the name together is good enough.
+        let last = std::time::Instant::now() >= until;
+        if !exists || last {
+            return !exists;
+        }
+        if let Some(handle) = handle {
+            // SAFETY: the handle was just created and is closed once.
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
 /// Makes this the one running copy, or asks the copy that already runs to
 /// show its window. `quiet` is the start with Windows (`--tray`), which must
 /// never pop a window up.
 pub fn claim_instance(quiet: bool) -> Startup {
     use windows::core::w;
-    use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, LPARAM, WPARAM};
-    use windows::Win32::System::Threading::CreateMutexW;
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{
         AllowSetForegroundWindow, FindWindowW, GetWindowThreadProcessId, PostMessageW,
     };
     // SAFETY: plain calls. The mutex handle is kept for the life of the
     // process on purpose: it is what marks this copy as running.
     unsafe {
-        let mutex = CreateMutexW(None, false, w!("Local\\DiskForge.OneCopy"));
-        let exists = mutex.is_ok() && GetLastError() == ERROR_ALREADY_EXISTS;
+        let (mutex, exists) = claim_name(ONE_COPY);
         let mut shown = false;
         if exists && !quiet {
             if let Ok(window) = FindWindowW(w!("DiskForgeTrayWindow"), PCWSTR::null()) {
@@ -156,7 +200,7 @@ pub fn claim_instance(quiet: bool) -> Startup {
         }
         let decision = startup_decision(exists, quiet, shown);
         if decision == Startup::HandOver {
-            if let Ok(handle) = mutex {
+            if let Some(handle) = mutex {
                 let _ = CloseHandle(handle);
             }
         }
@@ -500,6 +544,25 @@ mod tests {
         assert_eq!(startup_decision(true, true, false), Startup::HandOver);
         // The running copy could not be told: start anyway.
         assert_eq!(startup_decision(true, false, false), Startup::Run);
+    }
+
+    #[test]
+    fn the_name_of_the_running_copy_is_taken_over() {
+        let name = format!("Local\\DiskForge.Test.{}", std::process::id());
+        let (first, exists) = claim_name(&name);
+        assert!(first.is_some() && !exists);
+        assert!(!take_name(&name, std::time::Duration::from_millis(250)), "still held");
+        // That gave up holding a handle of its own, like a real late start.
+        let other = format!("{name}.b");
+        let held = claim_name(&other).0.unwrap().0 as usize;
+        let closer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            // SAFETY: the handle made above, closed once.
+            unsafe { CloseHandle(HANDLE(held as *mut c_void)).unwrap() };
+        });
+        assert!(take_name(&other, std::time::Duration::from_secs(20)));
+        closer.join().unwrap();
+        assert!(claim_name(&other).1, "held from now on");
     }
 
     #[test]

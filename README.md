@@ -21,7 +21,7 @@ Every SSD, hard disk, NVMe and USB drive in your PC: a clear verdict in plain wo
   <img alt="Read-only" src="https://img.shields.io/badge/drives-read%20only-10C98F?style=flat-square" />
   <img alt="Setup and portable" src="https://img.shields.io/badge/setup%20%2B%20portable-no%20runtimes-10C98F?style=flat-square" />
   <img alt="No telemetry" src="https://img.shields.io/badge/telemetry-none-10C98F?style=flat-square" />
-  <img alt="Tests" src="https://img.shields.io/badge/tests-93%20passing-10C98F?style=flat-square" />
+  <img alt="Tests" src="https://img.shields.io/badge/tests-101%20passing-10C98F?style=flat-square" />
   <img alt="Made by Zheer Khalid" src="https://img.shields.io/badge/made%20by-Zheer%20Khalid-26C6DA?style=flat-square" />
 </p>
 
@@ -97,7 +97,8 @@ Every SSD, hard disk, NVMe and USB drive in your PC: a clear verdict in plain wo
 <td width="50%" valign="top">
 
 ### 🧰 Surface scan, tools, reports
-- Read-only surface scan with a map of slow and unreadable areas
+- Read-only surface scan with a map of slow and unreadable areas, and a list of them you can save as CSV
+- The scan goes on in the notification area when you close the window, and tells you when it is done
 - TRIM status, with a button for Windows' own optimiser; check-disk status per volume
 - Which drive letter is on which physical drive
 - Report as HTML, text or JSON with serial numbers and volume names hidden by default

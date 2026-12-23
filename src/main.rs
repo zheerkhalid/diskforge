@@ -103,9 +103,13 @@ fn main() -> eframe::Result<()> {
         }
     }
 
+    if has(diskforge::sys::TAKE_OVER_FLAG) {
+        diskforge::sys::take_over();
+    }
     let own_window = has("--demo") || has("--screenshot");
     if !own_window
         && !has(diskforge::sys::NEW_INSTANCE_FLAG)
+        && !has(diskforge::sys::TAKE_OVER_FLAG)
         && diskforge::sys::claim_instance(has("--tray")) == diskforge::sys::Startup::HandOver
     {
         return Ok(());

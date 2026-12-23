@@ -265,6 +265,11 @@ pub struct Drive {
     /// alone: its health values are carried over from the check before.
     #[serde(default)]
     pub asleep: bool,
+    /// Model and serial number as Windows reports them (a drive behind a USB
+    /// adapter shows its own in `model` and `serial`): tells whether the
+    /// same drive is still there. Never written to a report.
+    #[serde(skip)]
+    pub windows_id: String,
 }
 
 impl Drive {
@@ -391,6 +396,21 @@ impl Scan {
             .iter()
             .map(|d| d.assessment.status)
             .fold(Health::Unknown, Health::worst)
+    }
+
+    /// The worst state in words. "Good" alone would hide drives whose health
+    /// could not be read.
+    pub fn overall(&self) -> String {
+        let worst = self.worst();
+        match self.unknown() {
+            n if n > 0 && worst == Health::Good => format!("{}, {n} unknown", worst.label()),
+            _ => worst.label().to_string(),
+        }
+    }
+
+    /// Drives whose health could not be read.
+    pub fn unknown(&self) -> usize {
+        self.drives.iter().filter(|d| d.assessment.status == Health::Unknown).count()
     }
 
     pub fn hottest(&self) -> Option<f32> {

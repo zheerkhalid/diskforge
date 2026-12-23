@@ -5,7 +5,7 @@
 /// Switches that stand alone.
 const FLAGS: &[&str] = &[
     "--help", "-h", "/?", "--tray", "--demo", "--json", "--no-mask", "--selftest", "--light",
-    crate::sys::NEW_INSTANCE_FLAG,
+    crate::sys::NEW_INSTANCE_FLAG, crate::sys::TAKE_OVER_FLAG,
 ];
 
 /// Switches followed by a value.

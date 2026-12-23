@@ -7,7 +7,7 @@
 use crate::model::{Assessment, Health, TempRange};
 use crate::util::fmt_count;
 use serde::{Deserialize, Serialize};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 /// A new snapshot is written at most this often while nothing changes.
@@ -149,7 +149,10 @@ pub fn compare(
 ) -> Vec<(Health, String, String)> {
     let mut out = Vec::new();
     let (b, n) = (before.health(), now.health());
-    if n > b && n >= Health::Watch {
+    // Heat alone is announced as heat (below), not as worse health: it would
+    // be told twice, and also when alerts about temperature are switched off.
+    let only_heat = n == Health::Watch && reason.is_some_and(|r| r.starts_with(crate::health::HEAT_REASON));
+    if n > b && n >= Health::Watch && !only_heat {
         out.push((
             n,
             format!("Health is now \"{}\"", n.label()),
@@ -251,6 +254,24 @@ pub fn compare(
     out
 }
 
+/// Seconds during which the same heat alert is not repeated.
+pub const HEAT_REPEAT_S: u64 = 6 * 3600;
+
+pub fn is_heat(title: &str) -> bool {
+    title.starts_with("Too hot") || title.starts_with("Running hot")
+}
+
+/// True when `events` already hold this heat alert for the drive from the
+/// last hours: a temperature that swings around a limit is told once, not at
+/// every check.
+pub fn heat_told_already(events: &[Event], key: &str, title: &str, now: u64) -> bool {
+    let kind = title.split(':').next();
+    is_heat(title)
+        && events
+            .iter()
+            .any(|e| e.drive_key == key && e.title.split(':').next() == kind && now.saturating_sub(e.time) < HEAT_REPEAT_S)
+}
+
 /// Files on disk.
 #[derive(Clone, Debug)]
 pub struct Store {
@@ -272,9 +293,10 @@ impl Store {
 
     /// All snapshots of a drive, oldest first. Damaged lines are skipped.
     pub fn load(&self, key: &str) -> Vec<Snapshot> {
-        let Ok(text) = std::fs::read_to_string(self.file(key)) else {
+        let Ok(bytes) = std::fs::read(self.file(key)) else {
             return Vec::new();
         };
+        let text = String::from_utf8_lossy(&bytes);
         let mut out: Vec<Snapshot> = text
             .lines()
             .filter_map(|l| serde_json::from_str(l).ok())
@@ -309,13 +331,22 @@ impl Store {
                 text.push_str(&serde_json::to_string(s).unwrap_or_default());
                 text.push('\n');
             }
-            std::fs::write(&path, text)?;
+            crate::util::write_atomic(&path, &text)?;
         } else {
             let mut f = std::fs::OpenOptions::new()
                 .create(true)
+                .read(true)
                 .append(true)
                 .open(&path)?;
-            writeln!(f, "{}", serde_json::to_string(snap).unwrap_or_default())?;
+            // After a line that was cut off (a power cut), start a new one,
+            // or this snapshot would be lost with it.
+            let mut last = *b"\n";
+            if f.metadata()?.len() > 0 {
+                f.seek(SeekFrom::End(-1))?;
+                f.read_exact(&mut last)?;
+            }
+            let start = if last == *b"\n" { "" } else { "\n" };
+            f.write_all(format!("{start}{}\n", serde_json::to_string(snap).unwrap_or_default()).as_bytes())?;
         }
         Ok((last, true))
     }
@@ -325,17 +356,14 @@ impl Store {
     }
 
     pub fn load_events(&self) -> Vec<Event> {
-        std::fs::read_to_string(self.events_file())
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default()
+        crate::util::read_list(&self.events_file())
     }
 
     pub fn save_events(&self, events: &[Event]) -> std::io::Result<()> {
         std::fs::create_dir_all(&self.dir)?;
         let start = events.len().saturating_sub(MAX_EVENTS);
         let text = serde_json::to_string_pretty(&events[start..]).unwrap_or_default();
-        std::fs::write(self.events_file(), text)
+        crate::util::write_atomic(&self.events_file(), &text)
     }
 
     /// Removes every snapshot and alert.
@@ -439,6 +467,40 @@ mod tests {
         store.clear().unwrap();
         assert!(store.load(key).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cut_off_line_costs_only_itself() {
+        let dir = temp_dir("cut");
+        let store = Store::new(&dir);
+        let key = "00ff00ff00ff00ff";
+        let snap = |time| Snapshot { time, ..Default::default() };
+        store.record(key, &snap(1_000)).unwrap();
+        let mut bytes = std::fs::read(store.file(key)).unwrap();
+        bytes.extend_from_slice(b"{\"t\":50\xff");
+        std::fs::write(store.file(key), bytes).unwrap();
+        assert_eq!(store.load(key).len(), 1);
+        store.record(key, &snap(10_000)).unwrap();
+        assert_eq!(store.load(key).iter().map(|s| s.time).collect::<Vec<_>>(), [1_000, 10_000]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn heat_is_told_once_and_not_as_worse_health() {
+        let range = TempRange::default();
+        let cool = Snapshot { status: 1, temp: Some(40.0), ..Default::default() };
+        let hot = Snapshot { status: 2, temp: Some(62.0), ..Default::default() };
+        let reason = format!("{} 62 °C is warm.", crate::health::HEAT_REASON);
+        let found = compare(&cool, &hot, &range, Some(&reason));
+        assert_eq!(found.iter().map(|e| e.1.as_str()).collect::<Vec<_>>(), ["Running hot: 62 °C"]);
+        assert_eq!(compare(&cool, &hot, &range, Some("A bad sector."))[0].1, "Health is now \"Watch\"");
+
+        let told = [Event { time: 1_000, drive_key: "a".into(), title: "Running hot: 62 °C".into(), ..Default::default() }];
+        assert!(heat_told_already(&told, "a", "Running hot: 61 °C", 2_000));
+        assert!(!heat_told_already(&told, "a", "Too hot: 71 °C", 2_000), "worse than what was told");
+        assert!(!heat_told_already(&told, "b", "Running hot: 61 °C", 2_000));
+        assert!(!heat_told_already(&told, "a", "Running hot: 61 °C", 1_000 + HEAT_REPEAT_S));
+        assert!(!heat_told_already(&told, "a", "Pending sectors went up", 2_000));
     }
 
     #[test]
