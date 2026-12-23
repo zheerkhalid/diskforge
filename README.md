@@ -139,7 +139,7 @@ Get it from the [**latest release**](https://github.com/zheerkhalid/diskforge/re
 |---|---|
 | `DiskForge-Setup.exe` | Per-user installer with shortcuts and an uninstaller |
 | `DiskForge-x.y.z-portable-x64.zip` | Portable: unzip and run |
-| `DiskForge.exe` | The bare 4.7 MB EXE |
+| `DiskForge.exe` | The bare 4.8 MB EXE |
 
 DiskForge runs as a normal user. NVMe health data, the speed test and everything else work without administrator rights. **Restart as administrator** (one click in the header) is needed for two things only, because Windows reserves them for administrators: the health data of SATA and most USB drives, and reading a whole drive for the surface scan.
 
